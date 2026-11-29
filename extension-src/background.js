@@ -2118,31 +2118,20 @@
     }
     return extensionName;
   };
-  const getBlockingPausedForAction = async () => {
-    try {
-      const response = await sendQueuedNativeMessage({
-        action: "getBlockingPausedState"
-      });
-      return Boolean(response && response.paused);
-    } catch (error) {
-      console.warn("[wBlock] Failed to resolve global pause state:", error);
-      return false;
-    }
-  };
   // Content Filtering off for the site slashes the W. getBlockingState reads
   // the filter-only list plus the master whitelist, the same state the popup
-  // switch shows; getSiteDisabledState only reads the master list.
-  const getSiteDisabledForAction = async host => {
-    const normalizedHost = normalizeSiteDisabledHost(host);
-    if (!normalizedHost) {
-      return false;
-    }
+  // switch shows, along with anyPaused for the toolbar paused indicator.
+  const getActionBlockingState = async host => {
     try {
-      const response = await requestBlockingState(normalizedHost);
-      return Boolean(response && response.disabled);
+      const response = await requestBlockingState(host || "");
+      const blockingPaused = Boolean(
+        typeof response?.anyPaused === "boolean" ? response.anyPaused : response?.paused
+      );
+      const siteDisabled = !blockingPaused && Boolean(response?.disabled);
+      return { blockingPaused, siteDisabled };
     } catch (error) {
-      console.warn("[wBlock] Failed to resolve action disabled state:", error);
-      return false;
+      console.warn("[wBlock] Failed to resolve action blocking state:", error);
+      return { blockingPaused: false, siteDisabled: false };
     }
   };
   // Only the active tab shows the action; the rest sync through onActivated.
@@ -2158,8 +2147,9 @@
     actionSyncGenerationByTab.set(tab.id, generation);
     const support = await resolveTabSupport(tab);
     const supported = support.supported;
-    const blockingPaused = supported ? await getBlockingPausedForAction() : false;
-    const siteDisabled = supported && !blockingPaused ? await getSiteDisabledForAction(support.host || "") : false;
+    const { blockingPaused, siteDisabled } = supported
+      ? await getActionBlockingState(support.host || "")
+      : { blockingPaused: false, siteDisabled: false };
     if (actionSyncGenerationByTab.get(tab.id) !== generation) {
       return;
     }

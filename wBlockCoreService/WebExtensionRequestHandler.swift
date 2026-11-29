@@ -115,7 +115,17 @@ public enum WebExtensionRequestHandler {
     @MainActor private static let userScriptPreparedPayloadCache = UserScriptPreparedPayloadCache()
     #if DEBUG
     @MainActor static var userScriptManagerOverrideForTesting: UserScriptManager?
+    nonisolated(unsafe) static var pauseGroupIdentifierOverrideForTesting: String?
     #endif
+
+    private static var pauseGroupIdentifier: String {
+        #if DEBUG
+        if let override = pauseGroupIdentifierOverrideForTesting {
+            return override
+        }
+        #endif
+        return GroupIdentifier.shared.value
+    }
 
     @MainActor
     private static var activeUserScriptManager: UserScriptManager {
@@ -833,8 +843,10 @@ public enum WebExtensionRequestHandler {
         }
     }
 
-    private static func handleGetBlockingPausedState(context: NSExtensionContext) {
-        let components = BlockingPauseStore.pausedComponents()
+    private static func blockingPausedStatePayload(
+        components: BlockingPauseComponents? = nil
+    ) -> [String: Any?] {
+        let components = components ?? BlockingPauseStore.pausedComponents(groupIdentifier: pauseGroupIdentifier)
         #if os(macOS)
         let resumeAvailable = NSRunningApplication.runningApplications(
             withBundleIdentifier: "skula.wBlock"
@@ -842,16 +854,20 @@ public enum WebExtensionRequestHandler {
         #else
         let resumeAvailable = false
         #endif
-        let response = createResponse(with: [
+        return [
             "paused": !components.isEmpty,
             "filtersPaused": components.contains(.filters),
             "userScriptsPaused": components.contains(.userScripts),
             "elementZapperPaused": components.contains(.elementZapper),
             // A resume keeps every component paused until its reload commits, which
             // can take a minute; the popup says Resuming instead of Paused then.
-            "resuming": !components.isEmpty && BlockingPauseStore.resumeStatus().status == .applying,
+            "resuming": !components.isEmpty && BlockingPauseStore.resumeStatus(groupIdentifier: pauseGroupIdentifier).status == .applying,
             "resumeAvailable": resumeAvailable
-        ])
+        ]
+    }
+
+    private static func handleGetBlockingPausedState(context: NSExtensionContext) {
+        let response = createResponse(with: blockingPausedStatePayload())
         context.completeRequest(returningItems: [response])
     }
 
@@ -912,12 +928,27 @@ public enum WebExtensionRequestHandler {
     private static func handleGetBlockingState(message: [String: Any?], context: NSExtensionContext) {
         let host = (message["host"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         Task { @MainActor in
-            let paused = BlockingPauseStore.isPaused(.filters)
+            let pausedComponents = BlockingPauseStore.pausedComponents(groupIdentifier: pauseGroupIdentifier)
+            let paused = pausedComponents.contains(.filters)
+            let anyPaused = !pausedComponents.isEmpty
+            if host.isEmpty {
+                let response = createResponse(with: [
+                    "disabled": false,
+                    "paused": paused,
+                    "anyPaused": anyPaused
+                ])
+                context.completeRequest(returningItems: [response])
+                return
+            }
             // Mirrors the advanced-rules gate above: filter-only sites report disabled
             // here so cached configurations are not replayed on them.
             let disabledSites = await currentFilterDisabledSites()
-            let disabled = !host.isEmpty && HostMatcher.isHostDisabled(host: host, disabledSites: disabledSites)
-            let response = createResponse(with: ["disabled": disabled, "paused": paused])
+            let disabled = HostMatcher.isHostDisabled(host: host, disabledSites: disabledSites)
+            let response = createResponse(with: [
+                "disabled": disabled,
+                "paused": paused,
+                "anyPaused": anyPaused
+            ])
             context.completeRequest(returningItems: [response])
         }
     }
