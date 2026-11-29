@@ -376,31 +376,49 @@
   const PERSISTED_CONFIG_CACHE_LIMIT = 40;
   const PERSIST_CONFIG_CACHE_DELAY_MS = 1000;
   let persistConfigCacheTimer = null;
+  let persistConfigCacheInFlight = false;
+  let persistConfigCachePending = false;
   const persistConfigCache = () => {
+    if (persistConfigCacheInFlight) {
+      persistConfigCachePending = true;
+      return;
+    }
     if (persistConfigCacheTimer !== null) {
       return;
     }
     const generation = configurationGeneration;
     persistConfigCacheTimer = setTimeout(async () => {
       persistConfigCacheTimer = null;
-      if (generation !== configurationGeneration) return;
+      if (generation !== configurationGeneration || persistConfigCacheInFlight) return;
+      persistConfigCacheInFlight = true;
+      persistConfigCachePending = false;
       try {
         const entries = [];
         for (const [key, configuration] of cache) {
           // Top-frame cache keys have no topUrl component.
-          if (key.endsWith("#")) {
+          if (key.endsWith("#") && key !== `${NATIVE_WARMUP_URL}#`) {
             entries.push([key, configuration]);
           }
         }
+        const ts = engineTimestamp;
         await browser.storage.local.set({
           [PERSISTED_CONFIG_CACHE_KEY]: {
             schemaVersion: PERSISTED_CONFIG_CACHE_SCHEMA_VERSION,
-            engineTimestamp,
+            engineTimestamp: ts,
             entries: entries.slice(-PERSISTED_CONFIG_CACHE_LIMIT)
           }
         });
+        if (generation !== configurationGeneration || ts !== engineTimestamp) {
+          void browser.storage.local.remove(PERSISTED_CONFIG_CACHE_KEY).catch(() => {});
+        }
       } catch (error) {
         console.warn("[wBlock] Failed to persist config cache:", error);
+      } finally {
+        persistConfigCacheInFlight = false;
+        if (persistConfigCachePending) {
+          persistConfigCachePending = false;
+          persistConfigCache();
+        }
       }
     }, PERSIST_CONFIG_CACHE_DELAY_MS);
   };
@@ -409,6 +427,7 @@
       clearTimeout(persistConfigCacheTimer);
       persistConfigCacheTimer = null;
     }
+    persistConfigCachePending = false;
     return browser.storage.local.remove(PERSISTED_CONFIG_CACHE_KEY).catch(error => {
       console.warn("[wBlock] Failed to clear persisted config cache:", error);
     });
@@ -668,13 +687,17 @@
     }
     if (generation !== configurationGeneration) return configuration;
     const fresh = epoch === nativeStateEpoch;
+    let previous = cache.get(key);
     // If the engine timestamp has been updated, clear the cache and update
     // the timestamp.
     if (configuration.engineTimestamp !== engineTimestamp) {
       cache.clear();
+      previous = undefined;
       forgetRecentNativeState();
       void clearWarmScriptlets();
       engineTimestamp = configuration.engineTimestamp;
+      // Drop obsolete persisted rules immediately even if an iframe sees the new timestamp first.
+      void clearPersistedConfigCache();
     }
     if (fresh) configValidatedAt.set(key, Date.now());
     // Save the new message in the cache for the given URL. Delete the key
@@ -687,7 +710,9 @@
       cache.delete(evicted);
       configValidatedAt.delete(evicted);
     }
-    persistConfigCache();
+    if (url !== NATIVE_WARMUP_URL && key.endsWith("#") && !previous) {
+      persistConfigCache();
+    }
     return configuration;
   };
   // Safari lacks onCreatedNavigationTarget. As in uBO, a newly created tab
