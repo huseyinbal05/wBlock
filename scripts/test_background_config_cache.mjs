@@ -760,6 +760,24 @@ for (const message of [
     mainFileStartedWhileFuncPending && coldMain.executed.length === 2);
 }
 
+// Query-less wblock:getCleanURL skips native calls.
+for (const source of [canonicalSource, bundleSource]) {
+  const cleanState = loadBackground({
+    source,
+    nativeHandler: message => message.action === "getCleanPageURL"
+      ? { ok: true, cleanUrl: "https://docs.example/?keep=1" }
+      : { payload: makeConfig([], 1) }
+  });
+  await sleep(20);
+  const beforeClean = cleanState.nativeMessages.filter(m => m.action === "getCleanPageURL").length;
+  const noQuery = await cleanState.onMessage({ action: "wblock:getCleanURL", url: "https://docs.example/path" });
+  const hashQuery = await cleanState.onMessage({ action: "wblock:getCleanURL", url: "https://docs.example/path#?utm=1" });
+  check("query-less and fragment-only URLs skip native getCleanPageURL",
+    noQuery.cleanUrl === "https://docs.example/path"
+      && hashQuery.cleanUrl === "https://docs.example/path#?utm=1"
+      && cleanState.nativeMessages.filter(m => m.action === "getCleanPageURL").length === beforeClean);
+}
+
 // Scenario J: disabled/paused cache misses remain uncached, and the first
 // navigation after re-enable/resume obtains a fresh active configuration.
 for (const [label, inertState, activeCSS] of [

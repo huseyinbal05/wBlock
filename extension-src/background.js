@@ -1430,6 +1430,14 @@
     if (message && message.action === "wblock:getCleanURL") {
       const url = typeof message.url === "string" ? message.url : "";
       if (isCloudflareChallengeURL(url)) return { ok: true, cleanUrl: url };
+      const queryIndex = url.indexOf("?");
+      const hashIndex = url.indexOf("#");
+      if (queryIndex === -1 || (hashIndex !== -1 && queryIndex > hashIndex)) {
+        return {
+          ok: true,
+          cleanUrl: url
+        };
+      }
       const response = await sendPriorityNativeMessage({ action: "getCleanPageURL", url });
       const cleanUrl = response && typeof response.cleanUrl === "string" ? response.cleanUrl : url;
       return {
