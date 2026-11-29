@@ -2286,11 +2286,14 @@
   const checkingShutOutTabs = new Set();
   const replacementTabs = new Set();
   const refusedOrigins = new Set();
+  // Top-frame InitContentScript messages prove a content script is alive for the tab's
+  // current origin, letting replaceShutOutTab skip redundant probes until loading.
+  const activeContentScriptOriginByTab = new Map();
   const replaceShutOutTab = async tab => {
     if (!browser.scripting?.executeScript || !/^https?:/i.test(tab.url || "")
       || isCloudflareChallengeURL(tab.url) || checkingShutOutTabs.has(tab.id)) return;
     const origin = new URL(tab.url).origin;
-    if (refusedOrigins.has(origin)) return;
+    if (refusedOrigins.has(origin) || activeContentScriptOriginByTab.get(tab.id) === origin) return;
     checkingShutOutTabs.add(tab.id);
     try {
       const probe = await browser.tabs.sendMessage(tab.id, { type: "wblock:pageSupportProbe" }, { frameId: 0 }).catch(() => null);
@@ -2317,6 +2320,9 @@
         }
         if (changeInfo && (changeInfo.status === "loading" || typeof changeInfo.url === "string")) {
           menuCommandsByTab.delete(tab.id);
+        }
+        if (changeInfo && changeInfo.status === "loading") {
+          activeContentScriptOriginByTab.delete(tab.id);
         }
         if (changeInfo && changeInfo.status && changeInfo.status !== "complete" && !changeInfo.url) {
           return;
@@ -2350,6 +2356,8 @@
         supportStateByTab.delete(tabId);
         actionSyncGenerationByTab.delete(tabId);
         menuCommandsByTab.delete(tabId);
+        activeContentScriptOriginByTab.delete(tabId);
+        replacementTabs.delete(tabId);
       });
     }
   }
@@ -2963,6 +2971,13 @@
   syncNoAutoplayScripts();
   syncGlobalPrivacyControl();
   browser.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (request && request.type === MessageType.InitContentScript
+      && sender && sender.tab && typeof sender.tab.id === "number" && sender.frameId === 0
+      && typeof sender.url === "string" && /^https?:/i.test(sender.url)) {
+      try {
+        activeContentScriptOriginByTab.set(sender.tab.id, new URL(sender.url).origin);
+      } catch {}
+    }
     scheduleInstallRemoveParamDNRRules(false);
     syncNoAutoplayScripts();
     syncGlobalPrivacyControl();
