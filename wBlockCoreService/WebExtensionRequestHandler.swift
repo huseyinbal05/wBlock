@@ -373,6 +373,7 @@ public enum WebExtensionRequestHandler {
                 // Respect the filter pause and per-site disable immediately for advanced rules.
                 Task { @MainActor in
                     let paused = BlockingPauseStore.isPaused(.filters)
+                    var didRefreshProtobufData = false
                     if paused {
                         message?["payload"] = emptyRulesPayload(disabled: false, paused: true)
                     } else {
@@ -390,6 +391,7 @@ public enum WebExtensionRequestHandler {
                         // native if-domain rule and uBO's per-site switch, it
                         // covers the site's frames too.
                         let disabledSites = await currentFilterDisabledSites()
+                        didRefreshProtobufData = true
                         let site = topURL ?? url
                         let disabled = HostMatcher.isHostDisabled(host: site.host ?? "", disabledSites: disabledSites)
                         if disabled {
@@ -415,8 +417,15 @@ public enum WebExtensionRequestHandler {
                         }
                     }
 
+                    if message?["includeUserScripts"] as? Bool == true || message?["includeZapper"] as? Bool == true,
+                       let host = url.host, !host.isEmpty {
+                        if didRefreshProtobufData {
+                            message?["zapper"] = zapperRulesSnapshot(hostname: host, manager: ProtobufDataManager.shared)
+                        } else {
+                            message?["zapper"] = await getZapperRules(hostname: host)
+                        }
+                    }
                     if message?["includeUserScripts"] as? Bool == true, let request = message {
-                        message?["zapper"] = await getZapperRules(hostname: url.host ?? "")
                         let scripts = await getUserScripts(message: request)
                         message?["userScripts"] = scripts["userScripts"] ?? []
                         message?["userScriptsError"] = scripts["error"] ?? nil
@@ -944,10 +953,16 @@ public enum WebExtensionRequestHandler {
             // here so cached configurations are not replayed on them.
             let disabledSites = await currentFilterDisabledSites()
             let disabled = HostMatcher.isHostDisabled(host: host, disabledSites: disabledSites)
+            let zapper = zapperRulesSnapshot(
+                hostname: host,
+                manager: ProtobufDataManager.shared,
+                isPaused: pausedComponents.contains(.elementZapper)
+            )
             let response = createResponse(with: [
                 "disabled": disabled,
                 "paused": paused,
-                "anyPaused": anyPaused
+                "anyPaused": anyPaused,
+                "zapper": zapper
             ])
             context.completeRequest(returningItems: [response])
         }
@@ -2047,17 +2062,29 @@ public enum WebExtensionRequestHandler {
     }
 
     @MainActor
+    private static func zapperRulesSnapshot(
+        hostname: String,
+        manager: ProtobufDataManager,
+        isPaused: Bool? = nil
+    ) -> [String: Any?] {
+        [
+            "ok": true,
+            "rules": manager.getZapperRules(forHost: hostname),
+            "inheritedRules": manager.getInheritedZapperRules(forHost: hostname),
+            // The site switch and the global pause stay separate. Folding the pause
+            // into `disabled` made the popup and page cache read the site as off
+            // after a resume committed between two native reads.
+            "disabled": manager.isZapperDisabled(forHost: hostname),
+            "paused": isPaused ?? BlockingPauseStore.isPaused(.elementZapper, groupIdentifier: pauseGroupIdentifier)
+        ]
+    }
+
+    @MainActor
     private static func getZapperRules(hostname: String) async -> [String: Any?] {
         let manager = ProtobufDataManager.shared
         await manager.waitUntilLoaded()
         _ = await manager.refreshFromDiskIfModified()
-        return ["ok": true, "rules": manager.getZapperRules(forHost: hostname),
-                "inheritedRules": manager.getInheritedZapperRules(forHost: hostname),
-                // The site switch and the global pause stay separate. Folding the pause
-                // into `disabled` made the popup and page cache read the site as off
-                // after a resume committed between two native reads.
-                "disabled": manager.isZapperDisabled(forHost: hostname),
-                "paused": BlockingPauseStore.isPaused(.elementZapper)]
+        return zapperRulesSnapshot(hostname: hostname, manager: manager)
     }
 
     private static func handleSetSiteZapperDisabled(message: [String: Any?], context: NSExtensionContext) {
