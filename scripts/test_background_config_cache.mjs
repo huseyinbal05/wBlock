@@ -764,7 +764,8 @@ for (const message of [
     mainFileStartedWhileFuncPending && coldMain.executed.length === 2);
 }
 
-// Query-less wblock:getCleanURL skips native calls.
+// Query-less wblock:getCleanURL skips native calls;
+// persistConfigCache avoids redundant disk writes on unchanged or warmup loads.
 for (const source of [canonicalSource, bundleSource]) {
   const cleanState = loadBackground({
     source,

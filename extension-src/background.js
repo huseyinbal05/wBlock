@@ -1388,7 +1388,7 @@
     if (message && message.action === "wblock:popup:nativeMessage") {
       const allowedActions = new Set([
         "logExtensionDiagnostic", "syncZapperRules", "getZapperRules",
-        "getBlockingPausedState", "getResumeRequestStatus", "resumeBlocking", "openApp",
+        "getPopupState", "getBlockingPausedState", "getResumeRequestStatus", "resumeBlocking", "openApp",
         "getSiteDisabledState", "setSiteDisabledState", "setSiteZapperDisabled",
         "getSiteFilterDisabledState", "setSiteFilterDisabledState", "setUserScriptsSiteDisabled", "setAllSiteComponentsDisabled",
         "getSiteCosmeticFilteringState", "setSiteCosmeticFilteringState",
@@ -2255,6 +2255,9 @@
     if (updates.length > 0) {
       await Promise.all(updates);
     }
+    if (actionSyncGenerationByTab.get(tab.id) !== generation) {
+      return;
+    }
     const fingerprint = JSON.stringify({
       supported: support.supported,
       blockingPaused,
@@ -3039,7 +3042,8 @@
   browser.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request && request.type === MessageType.InitContentScript
       && sender && sender.tab && typeof sender.tab.id === "number" && sender.frameId === 0
-      && typeof sender.url === "string" && /^https?:/i.test(sender.url)) {
+      && typeof sender.url === "string" && /^https?:/i.test(sender.url)
+      && !isCloudflareChallengeURL(sender.url)) {
       try {
         activeContentScriptOriginByTab.set(sender.tab.id, new URL(sender.url).origin);
       } catch {}
