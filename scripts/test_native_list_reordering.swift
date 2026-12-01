@@ -420,18 +420,33 @@ import SwiftUI
         reorderOutline.clearPressedRow()
         precondition(!tappableCell.pressState.isPressed && !tapped, "clearPressedRow must reset isPressed")
 
-        // Switching system/app appearance while MacReorderableList is mounted inside TabView + scrollingUnderToolbar()
-        // must re-render hosted row contrast in both Light -> Dark and Dark -> Light directions.
+        // A mounted row must receive both appearance changes through its SwiftUI
+        // environment. Reading the row's color scheme avoids window-server pixel
+        // capture, which depends on whether the CI runner can draw the window.
+        struct AppearanceRow: View {
+            @Environment(\.colorScheme) private var colorScheme
+            let onAppearance: (ColorScheme) -> Void
+
+            var body: some View {
+                Text("AdGuard Popup Blocker")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .padding(16)
+                    .task(id: colorScheme) { onAppearance(colorScheme) }
+            }
+        }
         struct AppearanceTabView: View {
             @State var tab = 1
             let rowID = UUID()
+            let onAppearance: (ColorScheme) -> Void
+
             var body: some View {
                 TabView(selection: $tab) {
                     Text("Filters").tag(0).tabItem { Label("Filters", systemImage: "shield") }
                     MacReorderableList(
                         sections: [MacListSection(id: "appearance", header: AnyView(Text("Protection")), rows: [
                             MacListRow(rowID) {
-                                Text("AdGuard Popup Blocker").font(.headline).foregroundStyle(.primary).padding(16)
+                                AppearanceRow(onAppearance: onAppearance)
                             }
                         ])],
                         header: AnyView(Text("Scripts 12").font(.title2.bold()).foregroundStyle(.primary).padding(16)),
@@ -444,38 +459,30 @@ import SwiftUI
                 .preferredColorScheme(nil)
             }
         }
-        func sampleContrast(_ view: NSView) -> (dark: Int, light: Int) {
-            let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
-            view.cacheDisplay(in: view.bounds, to: rep)
-            var dark = 0, light = 0
-            for y in stride(from: 60, to: Int(rep.pixelsHigh) - 20, by: 4) {
-                for x in stride(from: 20, to: Int(rep.pixelsWide) - 20, by: 4) {
-                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
-                    let lum = 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
-                    if lum < 0.25 { dark += 1 } else if lum > 0.75 { light += 1 }
-                }
-            }
-            return (dark, light)
-        }
-        let savedAppearance = NSApp.appearance
-        defer { NSApp.appearance = savedAppearance }
-        NSApp.appearance = NSAppearance(named: .aqua)
-        let tabHost = NSHostingView(rootView: AppearanceTabView())
+        var rowAppearance: ColorScheme?
+        let tabHost = NSHostingView(rootView: AppearanceTabView { rowAppearance = $0 })
         tabHost.frame = NSRect(x: 0, y: 0, width: 540, height: 480)
         let tabWin = NSWindow(contentRect: tabHost.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        tabWin.appearance = NSAppearance(named: .aqua)
         tabWin.contentView = tabHost
-        tabWin.orderFrontRegardless()
-        try await settle(tabHost)
-        precondition(sampleContrast(tabHost).dark > 30, "light mode must render dark text pixels")
-        NSApp.appearance = NSAppearance(named: .darkAqua)
-        try await settle(tabHost)
-        try await Task.sleep(nanoseconds: 150_000_000)
-        precondition(sampleContrast(tabHost).light > 30, "switching to dark mode in place must render light text pixels")
-        NSApp.appearance = NSAppearance(named: .aqua)
-        try await settle(tabHost)
-        try await Task.sleep(nanoseconds: 150_000_000)
-        precondition(sampleContrast(tabHost).dark > 30, "switching back to light mode in place must render dark text pixels")
-        tabWin.orderOut(nil)
+
+        func expectRowAppearance(_ expected: ColorScheme) async throws {
+            let deadline = ContinuousClock.now + .seconds(2)
+            repeat {
+                try await settle(tabHost)
+                if rowAppearance == expected { return }
+            } while ContinuousClock.now < deadline
+            preconditionFailure("mounted row expected \(expected), observed \(String(describing: rowAppearance))")
+        }
+
+        try await expectRowAppearance(.light)
+        let appearanceOutline = descendants(tabHost).compactMap { $0 as? MacReorderableOutlineView }.first!
+        // Drive the AppKit appearance while the enclosing SwiftUI view stays
+        // light, so the row has to pick up the outline's live change.
+        appearanceOutline.appearance = NSAppearance(named: .darkAqua)
+        try await expectRowAppearance(.dark)
+        appearanceOutline.appearance = nil
+        try await expectRowAppearance(.light)
 
         print("PASS \(cases) insertion cases, filtered persistence, native source restrictions, hover/cancel/commit, stale deletion, header disclosure, selection, card boundaries, wrapping, scrolling, row reuse, shrink clamping, press highlight, live appearance switching and rapid result replacement")
     }
