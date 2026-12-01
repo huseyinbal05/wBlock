@@ -94,6 +94,52 @@ enum RuleText {
         return lines
     }
 
+    /// Iterates lines matching `String.enumerateLines` semantics without per-line
+    /// `String` allocation until the caller materializes one.
+    static func enumerateLines(_ text: String, _ body: (Substring, inout Bool) -> Void) {
+        var text = text
+        text.makeContiguousUTF8()
+        let utf8 = text.utf8
+        func line(_ from: Int, _ to: Int) -> Substring {
+            text[utf8.index(utf8.startIndex, offsetBy: from)..<utf8.index(utf8.startIndex, offsetBy: to)]
+        }
+        let scanned: Void? = utf8.withContiguousStorageIfAvailable { bytes in
+            var start = 0
+            var index = 0
+            var stop = false
+            while index < bytes.count {
+                let byte = bytes[index]
+                let width: Int
+                if byte == 0x0D, index + 1 < bytes.count, bytes[index + 1] == 0x0A {
+                    width = 2
+                } else if byte == 0x0A || byte == 0x0D {
+                    width = 1
+                } else if byte == 0xC2, index + 1 < bytes.count, bytes[index + 1] == 0x85 {
+                    width = 2
+                } else if byte == 0xE2, index + 2 < bytes.count, bytes[index + 1] == 0x80,
+                          bytes[index + 2] == 0xA8 || bytes[index + 2] == 0xA9 {
+                    width = 3
+                } else {
+                    index += 1
+                    continue
+                }
+                body(line(start, index), &stop)
+                if stop { return }
+                index += width
+                start = index
+            }
+            if bytes.count > start {
+                body(line(start, bytes.count), &stop)
+            }
+        }
+        guard scanned == nil else { return }
+        withoutActuallyEscaping(body) { body in
+            text.enumerateLines { raw, shouldStop in
+                body(raw[...], &shouldStop)
+            }
+        }
+    }
+
     /// `trimmingCharacters(in: .whitespaces)`, or `.whitespacesAndNewlines`.
     static func trimmed(_ text: String, newlines: Bool = false) -> Substring {
         trimmed(text[...], newlines: newlines)
@@ -239,13 +285,123 @@ struct RuleFingerprint: Hashable {
     private let second: Int
 
     init(_ identity: String) {
+        var identity = identity
+        identity.makeContiguousUTF8()
+        self = identity.utf8.withContiguousStorageIfAvailable { RuleFingerprint(utf8: $0) }
+            ?? Array(identity.utf8).withUnsafeBufferPointer { RuleFingerprint(utf8: $0) }
+    }
+
+    init(utf8 bytes: UnsafeBufferPointer<UInt8>) {
+        let raw = UnsafeRawBufferPointer(bytes)
         var hasher = Hasher()
-        hasher.combine(identity)
+        hasher.combine(bytes: raw)
         first = hasher.finalize()
         hasher = Hasher()
-        hasher.combine(identity.utf8.count)
-        hasher.combine(identity)
+        hasher.combine(bytes.count)
+        hasher.combine(bytes: raw)
         second = hasher.finalize()
+    }
+
+    /// Computes the fingerprint of `FilterRuleAnalysis.ruleIdentity(raw)` without
+    /// allocating a `String` for ASCII rules.
+    init(ruleIdentityOf raw: Substring) {
+        if let result = raw.utf8.withContiguousStorageIfAvailable({ Self.fromContiguousUTF8($0, raw: raw) }) {
+            self = result
+            return
+        }
+        self.init(FilterRuleAnalysis.ruleIdentity(raw))
+    }
+
+    private static func fromContiguousUTF8(_ bytes: UnsafeBufferPointer<UInt8>, raw: Substring) -> RuleFingerprint {
+        var start = 0
+        var end = bytes.count
+        while start < end, isASCIISpaceOrNewline(bytes[start]) { start += 1 }
+        while end > start, isASCIISpaceOrNewline(bytes[end - 1]) { end -= 1 }
+        if start < end, bytes[start] >= 0x80 || bytes[end - 1] >= 0x80 {
+            return RuleFingerprint(FilterRuleAnalysis.ruleIdentity(raw))
+        }
+        let trimmed = UnsafeBufferPointer(rebasing: bytes[start..<end])
+        let lowerRange = lowercaseRange(in: trimmed)
+        guard !lowerRange.isEmpty else {
+            return RuleFingerprint(utf8: trimmed)
+        }
+        var hasUpperASCII = false
+        for idx in lowerRange {
+            let byte = trimmed[idx]
+            if byte >= 0x80 {
+                return RuleFingerprint(FilterRuleAnalysis.ruleIdentity(raw))
+            }
+            if byte >= 0x41 && byte <= 0x5A {
+                hasUpperASCII = true
+            }
+        }
+        guard hasUpperASCII else {
+            return RuleFingerprint(utf8: trimmed)
+        }
+        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: trimmed.count) { buffer in
+            buffer.initialize(fromContentsOf: trimmed)
+            for idx in lowerRange {
+                let byte = buffer[idx]
+                if byte >= 0x41 && byte <= 0x5A {
+                    buffer[idx] = byte | 0x20
+                }
+            }
+            return RuleFingerprint(utf8: UnsafeBufferPointer(buffer))
+        }
+    }
+
+    private static func isASCIISpaceOrNewline(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || (byte >= 0x0A && byte <= 0x0D)
+    }
+
+    private static func lowercaseRange(in bytes: UnsafeBufferPointer<UInt8>) -> Range<Int> {
+        guard !bytes.isEmpty else { return 0..<0 }
+        if let marker = firstIndex(of: UInt8(ascii: "#"), in: bytes),
+           FilterRuleAnalysis.isCosmeticMarker(in: bytes, at: marker) {
+            for idx in 0..<marker where bytes[idx] == UInt8(ascii: "/") {
+                return 0..<0
+            }
+            return 0..<marker
+        }
+        let isException = bytes.count >= 2 && bytes[0] == UInt8(ascii: "@") && bytes[1] == UInt8(ascii: "@")
+        let bodyStart = isException ? 2 : 0
+        let dollar = firstIndex(of: UInt8(ascii: "$"), in: bytes, from: bodyStart) ?? bytes.count
+        if bodyStart < dollar, bytes[bodyStart] == UInt8(ascii: "/") {
+            return 0..<0
+        }
+        if dollar < bytes.count, hasMatchCaseOption(in: bytes, afterDollar: dollar) {
+            return 0..<0
+        }
+        return bodyStart..<dollar
+    }
+
+    private static func firstIndex(of target: UInt8, in bytes: UnsafeBufferPointer<UInt8>, from start: Int = 0) -> Int? {
+        var idx = start
+        while idx < bytes.count {
+            if bytes[idx] == target { return idx }
+            idx += 1
+        }
+        return nil
+    }
+
+    private static func hasMatchCaseOption(in bytes: UnsafeBufferPointer<UInt8>, afterDollar dollar: Int) -> Bool {
+        let needle = "match-case".utf8
+        var idx = dollar + 1
+        while idx < bytes.count {
+            var optEnd = idx
+            while optEnd < bytes.count, bytes[optEnd] != UInt8(ascii: ",") { optEnd += 1 }
+            if optEnd - idx == needle.count {
+                var matched = true
+                var offset = 0
+                for target in needle {
+                    if bytes[idx + offset] != target { matched = false; break }
+                    offset += 1
+                }
+                if matched { return true }
+            }
+            idx = optEnd + 1
+        }
+        return false
     }
 }
 
@@ -262,6 +418,11 @@ public struct FilterRuleAnalysis: Sendable {
         self.lines = lines
         var counts: [FilterRuleKind: Int] = [:]
         for line in lines { counts[line.kind, default: 0] += 1 }
+        self.counts = counts
+    }
+
+    init(lines: [Line], counts: [FilterRuleKind: Int]) {
+        self.lines = lines
         self.counts = counts
     }
 
@@ -293,6 +454,35 @@ public struct FilterRuleAnalysis: Sendable {
     }
 
     private static let cosmeticMarkers = ["##", "#@#", "#?#", "#@?#", "#$#", "#@$#", "#%#", "#@%#", "#$?#", "#@$?#"]
+
+    static func isCosmeticMarker(in bytes: UnsafeBufferPointer<UInt8>, at index: Int) -> Bool {
+        guard index + 1 < bytes.count, bytes[index] == UInt8(ascii: "#") else { return false }
+        let next = bytes[index + 1]
+        if next == UInt8(ascii: "#") { return true }
+        if next == UInt8(ascii: "@") {
+            guard index + 2 < bytes.count else { return false }
+            let third = bytes[index + 2]
+            if third == UInt8(ascii: "#") { return true }
+            if third == UInt8(ascii: "?") || third == UInt8(ascii: "%") {
+                return index + 3 < bytes.count && bytes[index + 3] == UInt8(ascii: "#")
+            }
+            if third == UInt8(ascii: "$") {
+                guard index + 3 < bytes.count else { return false }
+                if bytes[index + 3] == UInt8(ascii: "#") { return true }
+                return index + 4 < bytes.count && bytes[index + 3] == UInt8(ascii: "?") && bytes[index + 4] == UInt8(ascii: "#")
+            }
+            return false
+        }
+        if next == UInt8(ascii: "?") || next == UInt8(ascii: "%") {
+            return index + 2 < bytes.count && bytes[index + 2] == UInt8(ascii: "#")
+        }
+        if next == UInt8(ascii: "$") {
+            guard index + 2 < bytes.count else { return false }
+            if bytes[index + 2] == UInt8(ascii: "#") { return true }
+            return index + 3 < bytes.count && bytes[index + 2] == UInt8(ascii: "?") && bytes[index + 3] == UInt8(ascii: "#")
+        }
+        return false
+    }
 
     static func ruleIdentity(_ raw: Substring) -> String {
         let rule = RuleText.trimmed(raw, newlines: true)
@@ -333,47 +523,84 @@ public struct FilterRuleAnalysis: Sendable {
         seenInEarlierLists: Set<String> = [],
         isCancelled: @escaping () -> Bool = { false }
     ) -> FilterRuleAnalysis {
-        var seen = Set(seenInEarlierLists.map(ruleIdentity))
-        var lines: [Line] = []
-        var stop = false
-        let removeParamVocabulary = RemoveParamDNRRuleGenerator.NameVocabulary(rulesText: content)
-        content.enumerateLines { raw, shouldStop in
-            if isCancelled() { stop = true; shouldStop = true; return }
-            let trimmed = RuleText.trimmed(raw[...], newlines: true)
-            guard isRuleLine(trimmed) else {
-                lines.append(Line(text: raw, kind: .comment))
-                return
-            }
-            guard seen.insert(ruleIdentity(trimmed)).inserted else {
-                lines.append(Line(text: raw, kind: .duplicate))
-                return
-            }
-            lines.append(Line(text: raw, kind: classify(String(trimmed), removeParamVocabulary: removeParamVocabulary)))
+        let estimatedLines = max(16, content.utf8.count / 40)
+        var seen = Set<RuleFingerprint>(minimumCapacity: seenInEarlierLists.count + estimatedLines)
+        for rule in seenInEarlierLists {
+            seen.insert(RuleFingerprint(ruleIdentityOf: rule[...]))
         }
-        if stop { return FilterRuleAnalysis(lines: []) }
-        return FilterRuleAnalysis(lines: lines)
+        var lines: [Line] = []
+        lines.reserveCapacity(estimatedLines)
+        var counts: [FilterRuleKind: Int] = [:]
+        var stop = false
+        var removeParamVocabulary: RemoveParamDNRRuleGenerator.NameVocabulary?
+        var pendingIndices: [Int] = []
+        pendingIndices.reserveCapacity(estimatedLines)
+        var pendingBytes: [UInt8] = []
+        pendingBytes.reserveCapacity(content.utf8.count)
+
+        RuleText.enumerateLines(content) { raw, shouldStop in
+            if isCancelled() { stop = true; shouldStop = true; return }
+            let rawText = String(raw)
+            let trimmed = RuleText.trimmed(raw, newlines: true)
+            guard isRuleLine(trimmed) else {
+                lines.append(Line(text: rawText, kind: .comment))
+                counts[.comment, default: 0] += 1
+                return
+            }
+            guard seen.insert(RuleFingerprint(ruleIdentityOf: trimmed)).inserted else {
+                lines.append(Line(text: rawText, kind: .duplicate))
+                counts[.duplicate, default: 0] += 1
+                return
+            }
+            if trimmed.utf8.contains(UInt8(ascii: "$")),
+               RuleText.containsIgnoringASCIICase(trimmed, "removeparam") || RuleText.contains(trimmed, "uritransform") {
+                let vocabulary = removeParamVocabulary ?? {
+                    let built = RemoveParamDNRRuleGenerator.NameVocabulary(rulesText: content)
+                    removeParamVocabulary = built
+                    return built
+                }()
+                if let supported = RemoveParamDNRRuleGenerator.supportsRule(String(trimmed), vocabulary: vocabulary) {
+                    let kind: FilterRuleKind = supported ? .removeParam : .unsupported
+                    lines.append(Line(text: rawText, kind: kind))
+                    counts[kind, default: 0] += 1
+                    return
+                }
+            }
+            pendingIndices.append(lines.count)
+            lines.append(Line(text: rawText, kind: .unsupported))
+            pendingBytes.append(contentsOf: trimmed.utf8)
+            pendingBytes.append(0x0A)
+        }
+
+        if stop || isCancelled() { return FilterRuleAnalysis(lines: []) }
+        if !pendingIndices.isEmpty {
+            let classified = pendingBytes.withUnsafeBufferPointer { WBEngine.classifyLines(utf8: $0) }
+            if isCancelled() { return FilterRuleAnalysis(lines: []) }
+            if let classified {
+                let count = min(pendingIndices.count, classified.count)
+                for offset in 0..<count {
+                    let index = pendingIndices[offset]
+                    let kind = ruleKind(from: classified[offset])
+                    lines[index] = Line(text: lines[index].text, kind: kind)
+                    counts[kind, default: 0] += 1
+                }
+                if count < pendingIndices.count {
+                    counts[.unsupported, default: 0] += pendingIndices.count - count
+                }
+            } else {
+                counts[.unsupported, default: 0] += pendingIndices.count
+            }
+        }
+        return FilterRuleAnalysis(lines: lines, counts: counts)
     }
 
-    static func classify(_ rule: String, removeParamVocabulary: RemoveParamDNRRuleGenerator.NameVocabulary) -> FilterRuleKind {
-        if let supported = RemoveParamDNRRuleGenerator.supportsRule(rule, vocabulary: removeParamVocabulary) {
-            return supported ? .removeParam : .unsupported
-        }
-        // The engine's own parse: procedural cosmetics and scriptlets need
-        // wBlock Scripts; everything else Safari applies natively.
-        guard let data = WBEngine.classify(line: rule),
-              let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return .unsupported }
-        switch parsed["status"] as? String {
-        case "ignored": return .comment
-        case "rule":
-            switch parsed["kind"] as? String {
-            case "network": return .network
-            case "cosmetic":
-                let body = parsed["body"] as? [String: Any]
-                return body?["type"] as? String == "hide" ? .elementHiding : .advanced
-            default: return .advanced
-            }
-        default: return .unsupported
+    private static func ruleKind(from kind: WBEngine.LineKind) -> FilterRuleKind {
+        switch kind {
+        case .ignored: return .comment
+        case .network: return .network
+        case .elementHiding: return .elementHiding
+        case .advanced: return .advanced
+        case .unsupported: return .unsupported
         }
     }
 }

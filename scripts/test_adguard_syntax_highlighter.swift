@@ -33,6 +33,11 @@
 // documented behaviour against these tricky inputs so future refactors cannot
 // drift silently — *not* to reproduce AdGuard's per-token boundaries exactly.
 
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 import Foundation
 
 @main
@@ -241,6 +246,34 @@ struct AdGuardSyntaxHighlighterTests {
             "bare dollar run matches the $$ html-filtering pattern (wBlock divergence from AdGuard's null)"
         )
 
+        // MARK: highlight(_:) parity with tokenize(_:) across multi-line & Unicode inputs
+
+        expectEqual(highlighter.tokenize(""), [], "empty input tokenizes to empty")
+        let emptyAttr = highlighter.highlight("")
+        if emptyAttr.length != 0 {
+            fail("empty input should highlight to zero-length attributed string")
+        }
+
+        let multiline = """
+        ! Comment with emoji 😀
+        # hosts comment
+        [Section Header]
+
+        @@||example.com^$script,third-party
+        ||ads.example.com/banner.js$image
+        example.com##.ad-box
+        example.com#?#.card:has(> .ad)
+        example.com#%#//scriptlet('set-constant', 'a', '1')
+        example.com$$div[id="ad"]
+        /ads\\/banner/
+        emoji.example##.😀-ad:has(.child)
+        plain.example
+        """ + "\n"
+
+        verifyHighlightMatchesTokenize(highlighter, text: multiline)
+        verifyHighlightMatchesTokenize(highlighter, text: "\n")
+        verifyHighlightMatchesTokenize(highlighter, text: "a\n\nb")
+
         print("PASS")
     }
 
@@ -272,6 +305,67 @@ struct AdGuardSyntaxHighlighterTests {
 
     private static func dump(_ tokens: [(AdGuardSyntaxHighlighter.TokenType, String)]) -> String {
         tokens.map { "\($0.0.rawValue)(`\($0.1)`)" }.joined(separator: ", ")
+    }
+
+    private static func verifyHighlightMatchesTokenize(
+        _ highlighter: AdGuardSyntaxHighlighter,
+        text: String
+    ) {
+        let theme = AdGuardSyntaxHighlighter.Theme.default
+        let baseFont = AdGuardSyntaxHighlighter.PlatformFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        #if canImport(AppKit)
+        let italicFont = NSFontManager.shared.convert(baseFont, toHaveTrait: .italicFontMask)
+        #else
+        let italicFont: AdGuardSyntaxHighlighter.PlatformFont = baseFont.fontDescriptor
+            .withSymbolicTraits(.traitItalic)
+            .map { AdGuardSyntaxHighlighter.PlatformFont(descriptor: $0, size: 13) } ?? baseFont
+        #endif
+
+        func expectedColor(for token: AdGuardSyntaxHighlighter.TokenType) -> AdGuardSyntaxHighlighter.PlatformColor {
+            switch token {
+            case .plain: return theme.defaultText
+            case .comment: return theme.comment
+            case .sectionHeader: return theme.sectionHeader
+            case .elementHiding: return theme.elementHiding
+            case .urlBlocking: return theme.urlBlocking
+            case .exception: return theme.exception
+            case .modifier: return theme.modifier
+            case .extendedCSS: return theme.extendedCSS
+            case .scriptlet: return theme.scriptlet
+            case .htmlFiltering: return theme.htmlFiltering
+            case .regexPattern: return theme.regexPattern
+            }
+        }
+
+        let tokens = highlighter.tokenize(text)
+        let attributed = highlighter.highlight(text)
+        if attributed.string != text {
+            fail("highlighted string mismatch")
+        }
+
+        var cursor = 0
+        for (token, str) in tokens {
+            let len = (str as NSString).length
+            guard len > 0 else { continue }
+            var effectiveRange = NSRange()
+            for offset in 0..<len {
+                let attrs = attributed.attributes(at: cursor + offset, effectiveRange: &effectiveRange)
+                let color = attrs[.foregroundColor] as? AdGuardSyntaxHighlighter.PlatformColor
+                let font = attrs[.font] as? AdGuardSyntaxHighlighter.PlatformFont
+                let wantColor = expectedColor(for: token)
+                let wantFont = token == .sectionHeader ? italicFont : baseFont
+                if color != wantColor {
+                    fail("color mismatch for token \(token.rawValue) (\(str.debugDescription)) at UTF-16 offset \(cursor + offset)")
+                }
+                if font != wantFont {
+                    fail("font mismatch for token \(token.rawValue) (\(str.debugDescription)) at UTF-16 offset \(cursor + offset)")
+                }
+            }
+            cursor += len
+        }
+        if cursor != attributed.length {
+            fail("token coverage length \(cursor) != attributed length \(attributed.length)")
+        }
     }
 
     private static func fail(_ message: String) -> Never {

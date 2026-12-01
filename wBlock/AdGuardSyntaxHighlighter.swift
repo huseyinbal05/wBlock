@@ -96,26 +96,126 @@ struct AdGuardSyntaxHighlighter {
 
     // MARK: - Rule patterns
 
-    private struct RulePattern {
-        let regex: NSRegularExpression
-        let tokenType: TokenType
-        let fullLine: Bool
-        let italic: Bool
+    private static let sectionHeaderRegex = compileRegex(#"^\[.+\]\s*$"#)
+    private static let scriptletRegex = compileRegex(#"^.+?#%#"#)
+    private static let htmlFilteringRegex = compileRegex(#"^.+?\$\$"#)
+    private static let elementHidingRegex = compileRegex(#"(##|#@#|#\?#|#\$#)"#)
+    private static let modifierRegex = compileRegex(#"\$(~?[\w-]+(?:=[^,\s]*)?(?:,~?[\w-]+(?:=[^,\s]*)?)*)$"#)
+    private static let extendedCSSRegex = compileRegex(#":(has|contains|matches-css|matches-attr|matches-property|if|if-not|nth-ancestor|upward|xpath|remove|remove-attr|remove-class|not)\("#)
+    private static let regexPatternRegex = compileRegex(#"^/.*/$"#)
 
-        init(_ pattern: String, tokenType: TokenType, fullLine: Bool = false, italic: Bool = false, options: NSRegularExpression.Options = []) {
-            // swiftlint:disable:next force_try
-            self.regex = try! NSRegularExpression(pattern: pattern, options: options)
-            self.tokenType = tokenType
-            self.fullLine = fullLine
-            self.italic = italic
+    private static func compileRegex(_ pattern: String) -> NSRegularExpression {
+        // swiftlint:disable:next force_try
+        try! NSRegularExpression(pattern: pattern)
+    }
+
+    private struct LineScan {
+        let firstByte: UInt8
+        let secondByte: UInt8?
+        let lastByte: UInt8
+        let byteCount: Int
+        let utf16Length: Int
+        let hasHash: Bool
+        let hasDollar: Bool
+        let hasColon: Bool
+        let hasOpenParen: Bool
+        let hasScriptletMarker: Bool
+        let hasHTMLMarker: Bool
+
+        static func scan(_ bytes: UnsafeBufferPointer<UInt8>, start: Int, end: Int) -> LineScan {
+            let count = end - start
+            guard count > 0 else {
+                return LineScan(
+                    firstByte: 0, secondByte: nil, lastByte: 0, byteCount: 0, utf16Length: 0,
+                    hasHash: false, hasDollar: false, hasColon: false, hasOpenParen: false,
+                    hasScriptletMarker: false, hasHTMLMarker: false
+                )
+            }
+            let first = bytes[start]
+            let second: UInt8? = count > 1 ? bytes[start + 1] : nil
+            let last = bytes[end - 1]
+
+            // Comment fast path: `!` or `#` not followed by a cosmetic marker byte.
+            if first == UInt8(ascii: "!") || (first == UInt8(ascii: "#") && !isCosmeticMarkerSecondByte(second)) {
+                return LineScan(
+                    firstByte: first, secondByte: second, lastByte: last, byteCount: count,
+                    utf16Length: utf16Count(bytes, start: start, end: end),
+                    hasHash: false, hasDollar: false, hasColon: false, hasOpenParen: false,
+                    hasScriptletMarker: false, hasHTMLMarker: false
+                )
+            }
+
+            var utf16Length = 0
+            var hasHash = false
+            var hasDollar = false
+            var hasColon = false
+            var hasOpenParen = false
+            var hasScriptletMarker = false
+            var hasHTMLMarker = false
+
+            var i = start
+            while i < end {
+                let b = bytes[i]
+                if (b & 0xC0) != 0x80 {
+                    utf16Length += b >= 0xF0 ? 2 : 1
+                }
+                switch b {
+                case UInt8(ascii: "#"):
+                    hasHash = true
+                    if !hasScriptletMarker, i > start, i + 2 < end,
+                       bytes[i + 1] == UInt8(ascii: "%"), bytes[i + 2] == UInt8(ascii: "#") {
+                        hasScriptletMarker = true
+                    }
+                case UInt8(ascii: "$"):
+                    hasDollar = true
+                    if !hasHTMLMarker, i > start, i + 1 < end, bytes[i + 1] == UInt8(ascii: "$") {
+                        hasHTMLMarker = true
+                    }
+                case UInt8(ascii: ":"):
+                    hasColon = true
+                case UInt8(ascii: "("):
+                    hasOpenParen = true
+                default:
+                    break
+                }
+                i += 1
+            }
+
+            return LineScan(
+                firstByte: first, secondByte: second, lastByte: last, byteCount: count,
+                utf16Length: utf16Length, hasHash: hasHash, hasDollar: hasDollar,
+                hasColon: hasColon, hasOpenParen: hasOpenParen,
+                hasScriptletMarker: hasScriptletMarker, hasHTMLMarker: hasHTMLMarker
+            )
+        }
+
+        private static func utf16Count(_ bytes: UnsafeBufferPointer<UInt8>, start: Int, end: Int) -> Int {
+            var length = 0
+            var i = start
+            while i < end {
+                let b = bytes[i]
+                if (b & 0xC0) != 0x80 {
+                    length += b >= 0xF0 ? 2 : 1
+                }
+                i += 1
+            }
+            return length
+        }
+
+        static func isCosmeticMarkerSecondByte(_ byte: UInt8?) -> Bool {
+            guard let byte else { return false }
+            return byte == UInt8(ascii: "#")
+                || byte == UInt8(ascii: "@")
+                || byte == UInt8(ascii: "?")
+                || byte == UInt8(ascii: "%")
+                || byte == UInt8(ascii: "$")
         }
     }
 
     private let theme: Theme
-    private let linePatterns: [RulePattern]
-    private let inlinePatterns: [RulePattern]
     private let baseFont: PlatformFont
     private let italicFont: PlatformFont
+    private let defaultAttributes: [NSAttributedString.Key: Any]
 
     // MARK: - Init
 
@@ -134,53 +234,48 @@ struct AdGuardSyntaxHighlighter {
         }
         #endif
 
-        // Line-level patterns (checked in order, first match wins for full-line coloring).
-        //
-        // The hash-comment pattern comes *before* the scriptlet/html-filtering patterns
-        // AND uses a negative-lookahead-style guard (`[^#@?%$]|$` as the second char):
-        // a leading `#` that is NOT immediately followed by a cosmetic-marker character
-        // (@, ?, %, $, or the second `#`) is a comment, mirroring AdGuard's
-        // `RuleFactory.isComment`. This keeps `# comment`, `#comment`, `#+comment`,
-        // `# ########################`, and lone `#` from being mis-colored as cosmetic
-        // while leaving real markers (`##`, `#@#`, `#?#`, `#%#`, `#$#`, ...) untouched.
-        self.linePatterns = [
-            RulePattern("^!", tokenType: .comment, fullLine: true),
-            RulePattern("^#([^#@?%$]|$)", tokenType: .comment, fullLine: true),
-            RulePattern("^\\[.+\\]\\s*$", tokenType: .sectionHeader, fullLine: true, italic: true),
-            RulePattern("^.+?#%#", tokenType: .scriptlet, fullLine: true),
-            RulePattern("^.+?\\$\\$", tokenType: .htmlFiltering, fullLine: true),
-        ]
-
-        // Inline patterns (applied as overlays after line-level coloring).
-        // Later patterns overwrite earlier ones on overlapping ranges, matching the
-        // previous addAttribute(_:value:range:) overlay semantics.
-        self.inlinePatterns = [
-            RulePattern("^@@", tokenType: .exception),
-            RulePattern("(##|#@#|#\\?#|#\\$#)", tokenType: .elementHiding),
-            RulePattern("^\\|\\|", tokenType: .urlBlocking),
-            RulePattern("\\$(~?[\\w-]+(?:=[^,\\s]*)?(?:,~?[\\w-]+(?:=[^,\\s]*)?)*)$", tokenType: .modifier),
-            RulePattern(":(has|contains|matches-css|matches-attr|matches-property|if|if-not|nth-ancestor|upward|xpath|remove|remove-attr|remove-class|not)\\(", tokenType: .extendedCSS),
-            RulePattern("^/.*/$", tokenType: .regexPattern),
+        self.defaultAttributes = [
+            .foregroundColor: theme.defaultText,
+            .font: baseFont
         ]
     }
 
     // MARK: - Highlight
 
     func highlight(_ text: String) -> NSAttributedString {
-        let result = NSMutableAttributedString()
-        let lines = text.components(separatedBy: "\n")
+        guard !text.isEmpty else { return NSAttributedString() }
 
-        let defaultAttributes: [NSAttributedString.Key: Any] = [
-            .foregroundColor: theme.defaultText,
-            .font: baseFont
-        ]
+        let result = NSMutableAttributedString(string: text, attributes: defaultAttributes)
+        // Use the NSString-backed backing string for NSRegularExpression so repeated
+        // subrange matching avoids re-bridging native Swift String storage per call.
+        let regexText = result.string
+        var utf8Text = text
+        utf8Text.makeContiguousUTF8()
 
-        for (index, line) in lines.enumerated() {
-            let attributed = highlightLine(line)
-            result.append(attributed)
-            if index < lines.count - 1 {
-                result.append(NSAttributedString(string: "\n", attributes: defaultAttributes))
+        result.beginEditing()
+        defer { result.endEditing() }
+
+        let applied: Void? = utf8Text.utf8.withContiguousStorageIfAvailable { bytes in
+            var start = 0
+            var utf16Offset = 0
+            var index = 0
+            let count = bytes.count
+            while index <= count {
+                if index == count || bytes[index] == 0x0A {
+                    if index > start {
+                        let scan = LineScan.scan(bytes, start: start, end: index)
+                        let lineRange = NSRange(location: utf16Offset, length: scan.utf16Length)
+                        applyLineAttributes(scan: scan, to: result, in: regexText, lineRange: lineRange)
+                        utf16Offset += scan.utf16Length
+                    }
+                    utf16Offset += 1
+                    start = index + 1
+                }
+                index += 1
             }
+        }
+        if applied == nil {
+            highlightFallback(regexText, into: result)
         }
 
         return result
@@ -199,13 +294,16 @@ struct AdGuardSyntaxHighlighter {
     ///    patterns win on overlap), reproducing the prior overlay coloring.
     /// Consecutive equal-type characters are merged into one token.
     func tokenize(_ text: String) -> [(token: TokenType, str: String)] {
-        let lines = text.components(separatedBy: "\n")
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
         var result: [(token: TokenType, str: String)] = []
         result.reserveCapacity(lines.count * 2)
 
-        for (index, line) in lines.enumerated() {
-            for (token, str) in tokenizeLineSegments(line) {
-                result.append((token, str))
+        for (index, slice) in lines.enumerated() {
+            if !slice.isEmpty {
+                let line = String(slice)
+                for segment in tokenizeLineSegments(line) {
+                    result.append(segment)
+                }
             }
             if index < lines.count - 1 {
                 result.append((.plain, "\n"))
@@ -216,82 +314,173 @@ struct AdGuardSyntaxHighlighter {
 
     // MARK: - Internals
 
-    private func highlightLine(_ line: String) -> NSAttributedString {
-        let segments = tokenizeLineSegments(line)
-
-        if segments.count == 1, let segment = segments.first {
-            return NSAttributedString(string: segment.str, attributes: attributes(for: segment.token))
+    private func highlightFallback(_ text: String, into result: NSMutableAttributedString) {
+        let nsText = text as NSString
+        let totalLength = nsText.length
+        var loc = 0
+        while loc < totalLength {
+            let nl = nsText.range(of: "\n", options: .literal, range: NSRange(location: loc, length: totalLength - loc))
+            let end = nl.location == NSNotFound ? totalLength : nl.location
+            if end > loc {
+                let lineRange = NSRange(location: loc, length: end - loc)
+                var line = nsText.substring(with: lineRange)
+                line.makeContiguousUTF8()
+                line.utf8.withContiguousStorageIfAvailable { bytes in
+                    let scan = LineScan.scan(bytes, start: 0, end: bytes.count)
+                    applyLineAttributes(scan: scan, to: result, in: text, lineRange: lineRange)
+                }
+            }
+            if nl.location == NSNotFound { break }
+            loc = end + 1
         }
+    }
 
-        let attributed = NSMutableAttributedString()
-        for (token, str) in segments {
-            attributed.append(NSAttributedString(string: str, attributes: attributes(for: token)))
+    private func applyLineAttributes(
+        scan: LineScan,
+        to result: NSMutableAttributedString,
+        in text: String,
+        lineRange: NSRange
+    ) {
+        if let token = Self.fullLineToken(for: scan, in: text, lineRange: lineRange) {
+            result.addAttribute(.foregroundColor, value: color(for: token), range: lineRange)
+            if token == .sectionHeader {
+                result.addAttribute(.font, value: italicFont, range: lineRange)
+            }
+            return
         }
-        return attributed
+        Self.forEachInlineMatch(for: scan, in: text, lineRange: lineRange) { token, range in
+            result.addAttribute(.foregroundColor, value: color(for: token), range: range)
+        }
     }
 
     private func tokenizeLineSegments(_ line: String) -> [(token: TokenType, str: String)] {
-        let nsLine = line as NSString
-        let length = nsLine.length
+        var lineCopy = line
+        lineCopy.makeContiguousUTF8()
+        guard let scan = lineCopy.utf8.withContiguousStorageIfAvailable({ bytes in
+            LineScan.scan(bytes, start: 0, end: bytes.count)
+        }) else {
+            return [(.plain, line)]
+        }
+
+        let length = scan.utf16Length
         if length == 0 { return [] }
-
-        // 1. Full-line patterns: first match wins, whole line gets that type.
         let fullRange = NSRange(location: 0, length: length)
-        for pattern in linePatterns where pattern.fullLine {
-            if pattern.regex.firstMatch(in: line, options: [], range: fullRange) != nil {
-                return [(pattern.tokenType, line)]
+
+        if let fullToken = Self.fullLineToken(for: scan, in: line, lineRange: fullRange) {
+            return [(fullToken, line)]
+        }
+
+        var classes: [TokenType]?
+        Self.forEachInlineMatch(for: scan, in: line, lineRange: fullRange) { token, range in
+            guard range.location != NSNotFound, range.location + range.length <= length else { return }
+            if classes == nil {
+                classes = Array(repeating: .plain, count: length)
+            }
+            for i in range.location..<(range.location + range.length) {
+                classes![i] = token
             }
         }
 
-        // 2. Inline overlay patterns over a `.plain` baseline.
-        var classes = Array(repeating: TokenType.plain, count: length)
-        for pattern in inlinePatterns {
-            let matches = pattern.regex.matches(in: line, options: [], range: fullRange)
-            for match in matches {
-                let r = match.range
-                guard r.location != NSNotFound, r.location + r.length <= length else { continue }
-                for i in 0..<r.length {
-                    classes[r.location + i] = pattern.tokenType
-                }
-            }
+        guard let classes else {
+            return [(.plain, line)]
         }
 
-        // 3. Merge consecutive equal types into one token.
+        let nsLine = line as NSString
         var segments: [(token: TokenType, str: String)] = []
         var i = 0
         while i < length {
             let t = classes[i]
             var j = i + 1
             while j < length, classes[j] == t { j += 1 }
-            let range = NSRange(location: i, length: j - i)
-            segments.append((t, nsLine.substring(with: range)))
+            segments.append((t, nsLine.substring(with: NSRange(location: i, length: j - i))))
             i = j
         }
         return segments
     }
 
-    private func attributes(for token: TokenType) -> [NSAttributedString.Key: Any] {
-        let color: PlatformColor
+    private static func fullLineToken(for scan: LineScan, in text: String, lineRange: NSRange) -> TokenType? {
+        // Line-level patterns (checked in order, first match wins for full-line coloring).
+        //
+        // A leading `#` NOT immediately followed by a cosmetic-marker character
+        // (`@`, `?`, `%`, `$`, or a second `#`) is a comment, mirroring AdGuard's
+        // `RuleFactory.isComment`.
+        if scan.firstByte == UInt8(ascii: "!") {
+            return .comment
+        }
+        if scan.firstByte == UInt8(ascii: "#"), !LineScan.isCosmeticMarkerSecondByte(scan.secondByte) {
+            return .comment
+        }
+        if scan.firstByte == UInt8(ascii: "["), scan.byteCount >= 3,
+           sectionHeaderRegex.firstMatch(in: text, options: [], range: lineRange) != nil {
+            return .sectionHeader
+        }
+        if scan.hasScriptletMarker,
+           scriptletRegex.firstMatch(in: text, options: [], range: lineRange) != nil {
+            return .scriptlet
+        }
+        if scan.hasHTMLMarker,
+           htmlFilteringRegex.firstMatch(in: text, options: [], range: lineRange) != nil {
+            return .htmlFiltering
+        }
+        return nil
+    }
+
+    private static func forEachInlineMatch(
+        for scan: LineScan,
+        in text: String,
+        lineRange: NSRange,
+        body: (TokenType, NSRange) -> Void
+    ) {
+        // Inline patterns in declaration order (later patterns win on overlap).
+        if scan.firstByte == UInt8(ascii: "@"), scan.secondByte == UInt8(ascii: "@") {
+            body(.exception, NSRange(location: lineRange.location, length: 2))
+        }
+        if scan.hasHash {
+            elementHidingRegex.enumerateMatches(in: text, options: [], range: lineRange) { match, _, _ in
+                if let range = match?.range, range.location != NSNotFound {
+                    body(.elementHiding, range)
+                }
+            }
+        }
+        if scan.firstByte == UInt8(ascii: "|"), scan.secondByte == UInt8(ascii: "|") {
+            body(.urlBlocking, NSRange(location: lineRange.location, length: 2))
+        }
+        if scan.hasDollar {
+            modifierRegex.enumerateMatches(in: text, options: [], range: lineRange) { match, _, _ in
+                if let range = match?.range, range.location != NSNotFound {
+                    body(.modifier, range)
+                }
+            }
+        }
+        if scan.hasColon, scan.hasOpenParen {
+            extendedCSSRegex.enumerateMatches(in: text, options: [], range: lineRange) { match, _, _ in
+                if let range = match?.range, range.location != NSNotFound {
+                    body(.extendedCSS, range)
+                }
+            }
+        }
+        if scan.byteCount >= 2,
+           scan.firstByte == UInt8(ascii: "/"),
+           scan.lastByte == UInt8(ascii: "/"),
+           let match = regexPatternRegex.firstMatch(in: text, options: [], range: lineRange),
+           match.range.location != NSNotFound {
+            body(.regexPattern, match.range)
+        }
+    }
+
+    private func color(for token: TokenType) -> PlatformColor {
         switch token {
-        case .plain:           color = theme.defaultText
-        case .comment:          color = theme.comment
-        case .sectionHeader:    color = theme.sectionHeader
-        case .elementHiding:    color = theme.elementHiding
-        case .urlBlocking:      color = theme.urlBlocking
-        case .exception:        color = theme.exception
-        case .modifier:         color = theme.modifier
-        case .extendedCSS:      color = theme.extendedCSS
-        case .scriptlet:        color = theme.scriptlet
-        case .htmlFiltering:    color = theme.htmlFiltering
-        case .regexPattern:     color = theme.regexPattern
+        case .plain:            return theme.defaultText
+        case .comment:          return theme.comment
+        case .sectionHeader:    return theme.sectionHeader
+        case .elementHiding:    return theme.elementHiding
+        case .urlBlocking:      return theme.urlBlocking
+        case .exception:        return theme.exception
+        case .modifier:         return theme.modifier
+        case .extendedCSS:      return theme.extendedCSS
+        case .scriptlet:        return theme.scriptlet
+        case .htmlFiltering:    return theme.htmlFiltering
+        case .regexPattern:     return theme.regexPattern
         }
-        var attrs: [NSAttributedString.Key: Any] = [
-            .foregroundColor: color,
-            .font: baseFont
-        ]
-        if token == .sectionHeader {
-            attrs[.font] = italicFont
-        }
-        return attrs
     }
 }

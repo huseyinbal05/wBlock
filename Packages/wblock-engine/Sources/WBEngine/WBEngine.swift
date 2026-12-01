@@ -259,10 +259,44 @@ public enum WBEngine {
         return String(cString: root)
     }
 
+    /// Compact classification of one filter line returned by `classifyLines(_:)`.
+    public enum LineKind: UInt8, Sendable {
+        case ignored = 0
+        case network = 1
+        case elementHiding = 2
+        case advanced = 3
+        case unsupported = 4
+    }
+
     /// The parsed form of one rule line as JSON, for the rule editor.
     public static func classify(line: String) -> Data? {
         guard let json = wbe_classify_line(line) else { return nil }
         defer { wbe_string_free(json) }
         return Data(bytes: json, count: strlen(json))
+    }
+
+    /// Classifies every newline-delimited line in `text` in one FFI call,
+    /// returning one `LineKind` per line in input order.
+    public static func classifyLines(_ text: String) -> [LineKind]? {
+        guard !text.isEmpty else { return [] }
+        var text = text
+        return text.withUTF8 { classifyLines(utf8: $0) }
+    }
+
+    /// Classifies every newline-delimited line in a UTF-8 byte buffer in one FFI call,
+    /// returning one `LineKind` per line in input order.
+    public static func classifyLines(utf8 buffer: UnsafeBufferPointer<UInt8>) -> [LineKind]? {
+        guard !buffer.isEmpty, let base = buffer.baseAddress else { return [] }
+        var out: UnsafeMutablePointer<UInt8>?
+        var length = 0
+        guard wbe_classify_lines(base, buffer.count, &out, &length) else { return nil }
+        guard length > 0, let out else { return [] }
+        defer { wbe_bytes_free(out, length) }
+        return Array(unsafeUninitializedCapacity: length) { dest, initializedCount in
+            for index in 0..<length {
+                dest[index] = LineKind(rawValue: out[index]) ?? .unsupported
+            }
+            initializedCount = length
+        }
     }
 }
