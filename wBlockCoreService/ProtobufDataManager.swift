@@ -6,9 +6,28 @@
 //
 
 import Foundation
+import CryptoKit
 internal import SwiftProtobuf
 import Combine
 import os.log
+
+private struct DataFileStamp: Equatable, Sendable {
+    let inode: UInt64
+    let size: Int64
+    let mtimeSec: Int
+    let mtimeNsec: Int
+
+    static func capture(atPath path: String) -> DataFileStamp? {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return nil }
+        return DataFileStamp(
+            inode: UInt64(info.st_ino),
+            size: Int64(info.st_size),
+            mtimeSec: info.st_mtimespec.tv_sec,
+            mtimeNsec: info.st_mtimespec.tv_nsec
+        )
+    }
+}
 
 private final class ZapperReplacementOutcome: @unchecked Sendable {
     private let lock = NSLock()
@@ -76,45 +95,56 @@ private func normalizeAppDataIdentifiers(_ data: inout Wblock_Data_AppData) -> B
 /// userscripts are installed, and one save can decode the same bytes several
 /// times (disk read, in-memory baseline, rebase read). The app and the Safari
 /// extension handlers also re-read the file on every request. Keying a small
-/// cache by the exact serialized bytes turns those repeats into a memcmp and a
-/// copy-on-write struct copy, without changing what any caller observes.
+/// cache by byte count + SHA-256 digest turns those repeats into a hash lookup
+/// and a copy-on-write struct copy without retaining full protobuf byte blobs.
 private final class AppDataDecodeCache: @unchecked Sendable {
     static let shared = AppDataDecodeCache()
 
+    private struct Key: Equatable {
+        let byteCount: Int
+        let digest: SHA256.Digest
+
+        static func == (lhs: Key, rhs: Key) -> Bool {
+            lhs.byteCount == rhs.byteCount && lhs.digest == rhs.digest
+        }
+    }
+
     private struct Entry {
-        let rawData: Data
+        let key: Key
         let appData: Wblock_Data_AppData
         let repaired: Bool
     }
 
     private let lock = NSLock()
     private var entries: [Entry] = []
-    private let capacity = 4
+    private let capacity = 2
 
     func decode(_ bytes: Data) throws -> (appData: Wblock_Data_AppData, repaired: Bool) {
         guard !bytes.isEmpty else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        if let cached = lookup(bytes) {
+        let key = Key(byteCount: bytes.count, digest: SHA256.hash(data: bytes))
+        if let cached = lookup(key) {
             return (cached.appData, cached.repaired)
         }
         var data = try Wblock_Data_AppData(serializedBytes: bytes)
         let repaired = normalizeAppDataIdentifiers(&data)
-        store(Entry(rawData: bytes, appData: data, repaired: repaired))
+        store(Entry(key: key, appData: data, repaired: repaired))
         return (data, repaired)
     }
 
     /// Records bytes the store just produced from an already normalized value so
     /// the next read of the file we wrote does not decode it again.
     func remember(_ bytes: Data, appData: Wblock_Data_AppData) {
-        if lookup(bytes) != nil { return }
-        store(Entry(rawData: bytes, appData: appData, repaired: false))
+        let key = Key(byteCount: bytes.count, digest: SHA256.hash(data: bytes))
+        if lookup(key) != nil { return }
+        store(Entry(key: key, appData: appData, repaired: false))
     }
 
-    private func lookup(_ bytes: Data) -> Entry? {
+    private func lookup(_ key: Key) -> Entry? {
         lock.lock()
         defer { lock.unlock() }
-        guard let index = entries.firstIndex(where: { $0.rawData.count == bytes.count && $0.rawData == bytes }) else {
+        guard let index = entries.firstIndex(where: { $0.key == key }) else {
             return nil
         }
         let entry = entries.remove(at: index)
@@ -125,6 +155,7 @@ private final class AppDataDecodeCache: @unchecked Sendable {
     private func store(_ entry: Entry) {
         lock.lock()
         defer { lock.unlock() }
+        entries.removeAll { $0.key == entry.key }
         entries.append(entry)
         if entries.count > capacity {
             entries.removeFirst(entries.count - capacity)
@@ -420,22 +451,18 @@ private actor ProtobufDiskStore {
         fileManager.fileExists(atPath: url.path)
     }
 
-    func modificationDate(for url: URL) -> Date? {
-        guard fileExists(at: url) else { return nil }
-        return (try? fileManager.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
-    }
-
-    func readAppData(from url: URL) throws -> (appData: Wblock_Data_AppData, rawData: Data, modificationDate: Date?, identitiesRepaired: Bool) {
+    func readAppData(from url: URL) throws -> (appData: Wblock_Data_AppData, rawData: Data, stamp: DataFileStamp?, identitiesRepaired: Bool) {
+        let stamp = DataFileStamp.capture(atPath: url.path)
         let rawData = try Data(contentsOf: url)
         let decoded = try AppDataDecodeCache.shared.decode(rawData)
-        return (appData: decoded.appData, rawData: rawData, modificationDate: modificationDate(for: url), identitiesRepaired: decoded.repaired)
+        return (appData: decoded.appData, rawData: rawData, stamp: stamp, identitiesRepaired: decoded.repaired)
     }
 
     func writeData(_ data: Data, to url: URL) throws {
         try data.write(to: url, options: .atomic)
     }
 
-    func dataVersion(for url: URL) -> Int64 {
+    private func dataVersion(for url: URL) -> Int64 {
         guard fileExists(at: url),
               let rawVersion = try? Data(contentsOf: url),
               let stringVersion = String(data: rawVersion, encoding: .utf8)?
@@ -530,8 +557,7 @@ private actor ProtobufDiskStore {
     ) throws -> (
         appData: Wblock_Data_AppData,
         rawData: Data,
-        modificationDate: Date?,
-        version: Int64,
+        stamp: DataFileStamp?,
         didWrite: Bool,
         result: Result
     ) {
@@ -544,14 +570,12 @@ private actor ProtobufDiskStore {
         }
         let updatedRawData = try workingData.serializedData()
         AppDataDecodeCache.shared.remember(updatedRawData, appData: workingData)
-        let currentVersion = dataVersion(for: versionURL)
 
         if !current.recoveredFromBackup, current.rawData == updatedRawData {
             return (
                 appData: workingData,
                 rawData: updatedRawData,
-                modificationDate: modificationDate(for: dataURL),
-                version: currentVersion,
+                stamp: DataFileStamp.capture(atPath: dataURL.path),
                 didWrite: false,
                 result: mutationResult
             )
@@ -565,14 +589,13 @@ private actor ProtobufDiskStore {
             backupURL: backupURL
         )
         try writeData(updatedRawData, to: dataURL)
-        let nextVersion = currentVersion + 1
+        let nextVersion = dataVersion(for: versionURL) + 1
         try writeDataVersion(nextVersion, to: versionURL)
 
         return (
             appData: workingData,
             rawData: updatedRawData,
-            modificationDate: modificationDate(for: dataURL),
-            version: nextVersion,
+            stamp: DataFileStamp.capture(atPath: dataURL.path),
             didWrite: true,
             result: mutationResult
         )
@@ -586,7 +609,7 @@ private actor ProtobufDiskStore {
         to dataURL: URL,
         backupURL: URL,
         versionURL: URL
-    ) throws -> (appData: Wblock_Data_AppData, rawData: Data, modificationDate: Date?, version: Int64, didWrite: Bool)? {
+    ) throws -> (appData: Wblock_Data_AppData, rawData: Data, stamp: DataFileStamp?, didWrite: Bool)? {
         let current = try readCurrentAppData(from: dataURL, backupURL: backupURL)
         var mergedSnapshot = appData
 
@@ -611,8 +634,7 @@ private actor ProtobufDiskStore {
             return (
                 appData: mergedSnapshot,
                 rawData: rawData,
-                modificationDate: modificationDate(for: dataURL),
-                version: dataVersion(for: versionURL),
+                stamp: DataFileStamp.capture(atPath: dataURL.path),
                 didWrite: false
             )
         }
@@ -629,7 +651,7 @@ private actor ProtobufDiskStore {
         let nextVersion = dataVersion(for: versionURL) + 1
         try writeDataVersion(nextVersion, to: versionURL)
 
-        return (appData: mergedSnapshot, rawData: rawData, modificationDate: modificationDate(for: dataURL), version: nextVersion, didWrite: true)
+        return (appData: mergedSnapshot, rawData: rawData, stamp: DataFileStamp.capture(atPath: dataURL.path), didWrite: true)
     }
 
 
@@ -641,8 +663,7 @@ private actor ProtobufDiskStore {
     ) throws -> (
         appData: Wblock_Data_AppData,
         rawData: Data,
-        modificationDate: Date?,
-        version: Int64,
+        stamp: DataFileStamp?,
         didWrite: Bool,
         result: Result
     ) {
@@ -663,7 +684,7 @@ private actor ProtobufDiskStore {
         to dataURL: URL,
         backupURL: URL,
         versionURL: URL
-    ) throws -> (appData: Wblock_Data_AppData, rawData: Data, modificationDate: Date?, version: Int64, didWrite: Bool)? {
+    ) throws -> (appData: Wblock_Data_AppData, rawData: Data, stamp: DataFileStamp?, didWrite: Bool)? {
         return try withExclusiveFileLock(for: dataURL) {
             try writeAppDataIfChangedOnce(
                 appData: appData,
@@ -681,20 +702,20 @@ private actor ProtobufDiskStore {
         backupURL: URL,
         versionURL: URL,
         fallbackAppData: Wblock_Data_AppData
-    ) throws -> (appData: Wblock_Data_AppData, rawData: Data, modificationDate: Date?, version: Int64, recoveredFromBackup: Bool)? {
+    ) throws -> (appData: Wblock_Data_AppData, rawData: Data, stamp: DataFileStamp?, recoveredFromBackup: Bool)? {
         try withExclusiveFileLock(for: dataURL) {
             guard fileExists(at: dataURL) else { return nil }
 
             // Only quarantine a file we could read but could not decode. Transient
             // filesystem read errors must surface without moving a potentially valid main.
+            let currentStamp = DataFileStamp.capture(atPath: dataURL.path)
             let currentRawData = try Data(contentsOf: dataURL)
             do {
                 let decoded = try AppDataDecodeCache.shared.decode(currentRawData)
                 return (
                     decoded.appData,
                     currentRawData,
-                    modificationDate(for: dataURL),
-                    dataVersion(for: versionURL),
+                    currentStamp,
                     false
                 )
             } catch {
@@ -737,8 +758,7 @@ private actor ProtobufDiskStore {
                 return (
                     replacementData,
                     replacementRawData,
-                    modificationDate(for: dataURL),
-                    nextVersion,
+                    DataFileStamp.capture(atPath: dataURL.path),
                     recoveredFromBackup
                 )
             }
@@ -750,15 +770,14 @@ private actor ProtobufDiskStore {
         dataURL: URL,
         backupURL: URL,
         versionURL: URL
-    ) throws -> (appData: Wblock_Data_AppData, rawData: Data, modificationDate: Date?, version: Int64, created: Bool) {
+    ) throws -> (appData: Wblock_Data_AppData, rawData: Data, stamp: DataFileStamp?, created: Bool) {
         try withExclusiveFileLock(for: dataURL) {
             if fileExists(at: dataURL) {
                 let existing = try readAppData(from: dataURL)
                 return (
                     existing.appData,
                     existing.rawData,
-                    existing.modificationDate,
-                    dataVersion(for: versionURL),
+                    existing.stamp,
                     false
                 )
             }
@@ -771,7 +790,7 @@ private actor ProtobufDiskStore {
                     try writeData(backupRawData, to: dataURL)
                     let nextVersion = dataVersion(for: versionURL) + 1
                     try writeDataVersion(nextVersion, to: versionURL)
-                    return (decoded.appData, backupRawData, modificationDate(for: dataURL), nextVersion, false)
+                    return (decoded.appData, backupRawData, DataFileStamp.capture(atPath: dataURL.path), false)
                 }
             }
             let rawData = try proposed.serializedData()
@@ -783,8 +802,7 @@ private actor ProtobufDiskStore {
             return (
                 proposed,
                 rawData,
-                modificationDate(for: dataURL),
-                nextVersion,
+                DataFileStamp.capture(atPath: dataURL.path),
                 true
             )
         }
@@ -800,10 +818,6 @@ private actor ProtobufDiskStore {
             }
             try AutoUpdateStateStore.reset(in: dataURL.deletingLastPathComponent())
         }
-    }
-
-    func autoUpdateStamp(in directory: URL) -> AutoUpdateStateStore.Stamp? {
-        AutoUpdateStateStore.stamp(in: directory)
     }
 
     func readAutoUpdateState(in directory: URL) -> (state: AutoUpdateStateStore.State, stamp: AutoUpdateStateStore.Stamp)? {
@@ -1080,12 +1094,11 @@ public class ProtobufDataManager: ObservableObject {
 
     @MainActor
     private func refreshAutoUpdateStateFromDiskIfNeeded(forceRead: Bool = false) async {
-        let directory = getDataDirectoryURL()
-        let currentStamp = await diskStore.autoUpdateStamp(in: directory)
+        let currentStamp = AutoUpdateStateStore.stamp(atPath: autoUpdateFilePath)
         if !forceRead, currentStamp == lastLoadedAutoUpdateStamp {
             return
         }
-        if let loaded = await diskStore.readAutoUpdateState(in: directory) {
+        if let loaded = await diskStore.readAutoUpdateState(in: resolvedDataDirectoryURL) {
             autoUpdateState = loaded.state
             lastLoadedAutoUpdateStamp = loaded.stamp
         } else {
@@ -1460,8 +1473,13 @@ public class ProtobufDataManager: ObservableObject {
     public static let shared = ProtobufDataManager()
     
     // MARK: - Published Properties
-    @Published var appData = Wblock_Data_AppData()
+    @Published var appData = Wblock_Data_AppData() {
+        didSet {
+            appDataRevision &+= 1
+        }
+    }
     @Published private(set) var autoUpdateState = Wblock_Data_AutoUpdateMetadata()
+    private(set) var appDataRevision: UInt64 = 0
 
     @Published public private(set) var isLoading = true
     @Published public private(set) var lastError: Error?
@@ -1476,12 +1494,16 @@ public class ProtobufDataManager: ObservableObject {
     private let logger = Logger(subsystem: "com.skula.wBlock", category: "ProtobufDataManager")
     private let fileManager = FileManager.default
     private let diskStore = ProtobufDiskStore()
-    private let dataDirectoryOverride: URL?
+    private let resolvedDataDirectoryURL: URL
+    private let dataFileURL: URL
+    private let backupFileURL: URL
+    private let dataVersionFileURL: URL
+    private let dataFilePath: String
+    private let autoUpdateFilePath: String
     private let dataFileName = "wblock_data.pb"
     private let backupFileName = "wblock_data_backup.pb"
     private let dataVersionFileName = "wblock_data.version"
-    private var lastLoadedDataFileModificationDate: Date?
-    private var lastLoadedDataVersion: Int64 = 0
+    private var lastLoadedDataFileStamp: DataFileStamp?
     private var lastLoadedAutoUpdateStamp: AutoUpdateStateStore.Stamp?
     private var initialLoadTask: Task<Void, Never>?
     /// Incremented before reset starts. Every asynchronous writer validates this token both
@@ -1492,20 +1514,18 @@ public class ProtobufDataManager: ObservableObject {
     /// This helps avoid clobbering concurrent writes from other processes that share the app group file.
     func latestAppDataSnapshot(forceReadFromDisk: Bool = false) async -> Wblock_Data_AppData {
         await refreshAutoUpdateStateFromDiskIfNeeded(forceRead: forceReadFromDisk)
-        let currentModDate = await diskStore.modificationDate(for: dataFileURL)
-        let currentVersion = await diskStore.dataVersion(for: dataVersionFileURL)
+        let currentStamp = DataFileStamp.capture(atPath: dataFilePath)
 
         // If nothing changed on disk, avoid redundant decode work.
         if !forceReadFromDisk,
-            let currentModDate,
-            currentModDate == lastLoadedDataFileModificationDate,
-            currentVersion == lastLoadedDataVersion
+            let currentStamp,
+            currentStamp == lastLoadedDataFileStamp
         {
             return appData
         }
 
         // Try to read the persisted file first to incorporate recent writes from extensions or helper processes.
-        if await diskStore.fileExists(at: dataFileURL),
+        if currentStamp != nil,
            let loaded = try? await diskStore.readAppData(from: dataFileURL) {
             var snapshot = loaded.appData
             // Edits still waiting on the save debounce sit on top of the disk copy;
@@ -1517,9 +1537,8 @@ public class ProtobufDataManager: ObservableObject {
                 snapshot = appData
                 mergePersistedChanges(in: &snapshot, comparedTo: previous, from: loaded.appData)
             }
-            lastLoadedDataFileModificationDate = loaded.modificationDate ?? currentModDate
+            lastLoadedDataFileStamp = loaded.stamp ?? currentStamp
             lastSavedData = loaded.rawData
-            lastLoadedDataVersion = currentVersion
             return snapshot
         }
 
@@ -1532,14 +1551,12 @@ public class ProtobufDataManager: ObservableObject {
     @discardableResult
     public func refreshFromDiskIfModified(forceRead: Bool = false) async -> Bool {
         await refreshAutoUpdateStateFromDiskIfNeeded(forceRead: forceRead)
-        guard let currentModDate = await diskStore.modificationDate(for: dataFileURL) else {
+        guard let currentStamp = DataFileStamp.capture(atPath: dataFilePath) else {
             return false
         }
-        let currentVersion = await diskStore.dataVersion(for: dataVersionFileURL)
         if !forceRead,
-            let lastLoaded = lastLoadedDataFileModificationDate,
-            lastLoaded == currentModDate,
-            currentVersion == lastLoadedDataVersion
+            let lastLoaded = lastLoadedDataFileStamp,
+            lastLoaded == currentStamp
         {
             return false
         }
@@ -1557,8 +1574,7 @@ public class ProtobufDataManager: ObservableObject {
                 }
             }
             lastSavedData = loaded.rawData
-            lastLoadedDataFileModificationDate = loaded.modificationDate ?? currentModDate
-            lastLoadedDataVersion = currentVersion
+            lastLoadedDataFileStamp = loaded.stamp ?? currentStamp
             lastError = nil
             if didChange {
                 // Saves made by Safari extensions must reach the app's cloud
@@ -1573,25 +1589,19 @@ public class ProtobufDataManager: ObservableObject {
         }
     }
     
-    // File URLs
-    private lazy var dataFileURL: URL = {
-        getDataDirectoryURL().appendingPathComponent(dataFileName)
-    }()
-    
-    private lazy var backupFileURL: URL = {
-        getDataDirectoryURL().appendingPathComponent(backupFileName)
-    }()
-
-    private lazy var dataVersionFileURL: URL = {
-        getDataDirectoryURL().appendingPathComponent(dataVersionFileName)
-    }()
-    
     // MARK: - Initialization
     init(
         dataDirectoryOverride: URL? = nil,
         startInitialLoad: Bool = true
     ) {
-        self.dataDirectoryOverride = dataDirectoryOverride
+        let directory = Self.resolveDataDirectoryURL(override: dataDirectoryOverride, fileManager: fileManager)
+        self.resolvedDataDirectoryURL = directory
+        let dataURL = directory.appendingPathComponent(dataFileName)
+        self.dataFileURL = dataURL
+        self.backupFileURL = directory.appendingPathComponent(backupFileName)
+        self.dataVersionFileURL = directory.appendingPathComponent(dataVersionFileName)
+        self.dataFilePath = dataURL.path
+        self.autoUpdateFilePath = AutoUpdateStateStore.fileURL(in: directory).path
         logger.info("🔧 ProtobufDataManager initializing...")
         setupDataDirectory()
         guard startInitialLoad else { return }
@@ -1667,8 +1677,7 @@ public class ProtobufDataManager: ObservableObject {
             guard writeGeneration == storageGeneration else { return false }
             var finalAppData = mutation.appData
             var finalRawData = mutation.rawData
-            var finalModificationDate = mutation.modificationDate
-            var finalVersion = mutation.version
+            var finalStamp = mutation.stamp
             var didWrite = mutation.didWrite
 
             // The immediate mutation read the disk snapshot, but the actor may also
@@ -1709,8 +1718,7 @@ public class ProtobufDataManager: ObservableObject {
                 ) {
                     finalAppData = result.appData
                     finalRawData = result.rawData
-                    finalModificationDate = result.modificationDate
-                    finalVersion = result.version
+                    finalStamp = result.stamp
                     didWrite = didWrite || result.didWrite
                 }
             }
@@ -1718,8 +1726,7 @@ public class ProtobufDataManager: ObservableObject {
             guard writeGeneration == storageGeneration else { return false }
             appData = finalAppData
             lastSavedData = finalRawData
-            lastLoadedDataFileModificationDate = finalModificationDate
-            lastLoadedDataVersion = finalVersion
+            lastLoadedDataFileStamp = finalStamp
             lastError = nil
 
             if didWrite {
@@ -1754,8 +1761,12 @@ public class ProtobufDataManager: ObservableObject {
     }
     
     private func getDataDirectoryURL() -> URL {
-        if let dataDirectoryOverride {
-            return dataDirectoryOverride
+        resolvedDataDirectoryURL
+    }
+
+    private static func resolveDataDirectoryURL(override: URL?, fileManager: FileManager) -> URL {
+        if let override {
+            return override
         }
         if let containerURL = fileManager.containerURL(forSecurityApplicationGroupIdentifier: GroupIdentifier.shared.value) {
             return containerURL.appendingPathComponent("ProtobufData")
@@ -1776,12 +1787,10 @@ public class ProtobufDataManager: ObservableObject {
             // Load protobuf data
             if await diskStore.fileExists(at: dataFileURL) {
                 let loaded = try await diskStore.readAppData(from: dataFileURL)
-                let dataVersion = await diskStore.dataVersion(for: dataVersionFileURL)
 
                 appData = loaded.appData
                 lastSavedData = loaded.rawData
-                lastLoadedDataFileModificationDate = loaded.modificationDate
-                lastLoadedDataVersion = dataVersion
+                lastLoadedDataFileStamp = loaded.stamp
                 lastError = nil
 
                 logger.info("✅ Loaded protobuf data (\(loaded.rawData.count) bytes)")
@@ -1839,8 +1848,7 @@ public class ProtobufDataManager: ObservableObject {
 
             appData = recovered.appData
             lastSavedData = recovered.rawData
-            lastLoadedDataFileModificationDate = recovered.modificationDate
-            lastLoadedDataVersion = recovered.version
+            lastLoadedDataFileStamp = recovered.stamp
             lastError = nil
             didRecoverToDefaultData = !recovered.recoveredFromBackup
 
@@ -1880,8 +1888,7 @@ public class ProtobufDataManager: ObservableObject {
         }
         guard storageGeneration == resetGeneration else { return false }
         lastSavedData = nil
-        lastLoadedDataFileModificationDate = nil
-        lastLoadedDataVersion = 0
+        lastLoadedDataFileStamp = nil
         autoUpdateState = Wblock_Data_AutoUpdateMetadata()
         lastLoadedAutoUpdateStamp = nil
         let storageResetResult = await UserScriptStorageManager.shared.reset()
@@ -1916,8 +1923,7 @@ public class ProtobufDataManager: ObservableObject {
         )
         appData = loaded.appData
         lastSavedData = loaded.rawData
-        lastLoadedDataFileModificationDate = loaded.modificationDate
-        lastLoadedDataVersion = loaded.version
+        lastLoadedDataFileStamp = loaded.stamp
         lastError = nil
     }
 
@@ -2031,8 +2037,7 @@ public class ProtobufDataManager: ObservableObject {
                     )
                 }
                 lastSavedData = result.rawData
-                lastLoadedDataFileModificationDate = result.modificationDate
-                lastLoadedDataVersion = result.version
+                lastLoadedDataFileStamp = result.stamp
                 lastError = nil
                 if result.didWrite {
                     logger.info("✅ Saved protobuf data (\(result.rawData.count) bytes)")

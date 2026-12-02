@@ -36,15 +36,19 @@ enum AutoUpdateStateStore {
         FileManager.default.fileExists(atPath: fileURL(in: directory).path)
     }
 
-    static func stamp(in directory: URL) -> Stamp? {
+    static func stamp(atPath path: String) -> Stamp? {
         var info = stat()
-        guard stat(fileURL(in: directory).path, &info) == 0 else { return nil }
+        guard stat(path, &info) == 0 else { return nil }
         return Stamp(
             inode: UInt64(info.st_ino),
             size: Int64(info.st_size),
             mtimeSec: info.st_mtimespec.tv_sec,
             mtimeNsec: info.st_mtimespec.tv_nsec
         )
+    }
+
+    static func stamp(in directory: URL) -> Stamp? {
+        stamp(atPath: fileURL(in: directory).path)
     }
 
     /// Returns a copy containing only the volatile operational fields,

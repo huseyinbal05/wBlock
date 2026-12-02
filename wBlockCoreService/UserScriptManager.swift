@@ -7,6 +7,7 @@
 
 import Combine
 import CryptoKit
+import Darwin
 import Foundation
 import os.log
 #if os(macOS)
@@ -149,6 +150,8 @@ public class UserScriptManager: ObservableObject {
             dataManagerSyncTask?.cancel()
             dataManagerSyncTask = nil
             dataManagerSyncGeneration &+= 1
+            userScriptsChangeGeneration &+= 1
+            lastExecutionRefreshState = nil
             cachedPayloadRevision = nil
             cachedPayloadManifestToken = nil
         }
@@ -181,6 +184,8 @@ public class UserScriptManager: ObservableObject {
     private var userScriptIndexByID: [UUID: Int] = [:]
     private var dataManagerSyncGeneration: UInt64 = 0
     private var dataManagerSyncTask: Task<Void, Never>?
+    private var userScriptsChangeGeneration: UInt64 = 0
+    private var lastExecutionRefreshState: ExecutionRefreshState?
     private var activePersistCount: Int = 0
     private var needsSyncAfterPersist = false
     private var nextUserScriptIntentRevision: UInt64 = 0
@@ -199,15 +204,13 @@ public class UserScriptManager: ObservableObject {
         if let cachedPayloadRevision, cachedPayloadManifestToken == manifestToken {
             return cachedPayloadRevision
         }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        var payload = (try? encoder.encode(userScripts)) ?? Data()
-        if let manifestToken {
-            payload.append(0)
-            payload.append(Data(manifestToken.utf8))
+        var hasher = SHA256()
+        Self.hash(UInt64(userScripts.count), into: &hasher)
+        for script in userScripts {
+            Self.hash(script, into: &hasher)
         }
-        // Scripts are plain Codable values; a failure here leaves revision 0.
-        let digest = SHA256.hash(data: payload)
+        Self.hash(manifestToken, into: &hasher)
+        let digest = hasher.finalize()
         // 53 bits: the injector and JSON carry it as a safe integer.
         let revision = digest.prefix(8).reduce(UInt64(0)) { $0 << 8 | UInt64($1) } >> 11
         cachedPayloadRevision = revision
@@ -216,6 +219,92 @@ public class UserScriptManager: ObservableObject {
     }
     private var cachedPayloadRevision: UInt64?
     private var cachedPayloadManifestToken: String?
+
+    private static func hash(_ value: UInt64, into hasher: inout SHA256) {
+        var littleEndian = value.littleEndian
+        withUnsafeBytes(of: &littleEndian) { buffer in
+            hasher.update(bufferPointer: buffer)
+        }
+    }
+
+    private static func hash(_ value: Bool, into hasher: inout SHA256) {
+        var byte: UInt8 = value ? 1 : 0
+        withUnsafeBytes(of: &byte) { buffer in
+            hasher.update(bufferPointer: buffer)
+        }
+    }
+
+    private static func hash(_ string: String, into hasher: inout SHA256) {
+        var copy = string
+        copy.withUTF8 { buffer in
+            hash(UInt64(buffer.count), into: &hasher)
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(buffer))
+        }
+    }
+
+    private static func hash(_ string: String?, into hasher: inout SHA256) {
+        guard let string else {
+            hash(false, into: &hasher)
+            return
+        }
+        hash(true, into: &hasher)
+        hash(string, into: &hasher)
+    }
+
+    private static func hash(_ strings: [String], into hasher: inout SHA256) {
+        hash(UInt64(strings.count), into: &hasher)
+        for string in strings {
+            hash(string, into: &hasher)
+        }
+    }
+
+    private static func hash(_ script: UserScript, into hasher: inout SHA256) {
+        withUnsafeBytes(of: script.id.uuid) { buffer in
+            hasher.update(bufferPointer: buffer)
+        }
+        hash(script.name, into: &hasher)
+        hash(script.url?.absoluteString, into: &hasher)
+        hash(script.isEnabled, into: &hasher)
+        hash(script.description, into: &hasher)
+        hash(script.author, into: &hasher)
+        hash(script.homepage, into: &hasher)
+        hash(script.metadataAuthorOverride, into: &hasher)
+        hash(script.metadataHomepageOverride, into: &hasher)
+        hash(script.version, into: &hasher)
+        hash(script.matches, into: &hasher)
+        hash(script.excludeMatches, into: &hasher)
+        hash(script.includes, into: &hasher)
+        hash(script.excludes, into: &hasher)
+        hash(script.runAt, into: &hasher)
+        hash(script.injectInto, into: &hasher)
+        hash(script.grant, into: &hasher)
+        hash(script.require, into: &hasher)
+        hash(UInt64(script.resource.count), into: &hasher)
+        for resource in script.resource {
+            hash(resource.name, into: &hasher)
+            hash(resource.url, into: &hasher)
+        }
+        hash(UInt64(script.resourceContents.count), into: &hasher)
+        for key in script.resourceContents.keys.sorted() {
+            hash(key, into: &hasher)
+            hash(script.resourceContents[key] ?? "", into: &hasher)
+        }
+        hash(script.noframes, into: &hasher)
+        hash(script.isUserStyle, into: &hasher)
+        hash(script.isLocal, into: &hasher)
+        hash(script.updateURL, into: &hasher)
+        hash(script.downloadURL, into: &hasher)
+        hash(script.content, into: &hasher)
+        if let lastUpdated = script.lastUpdated {
+            hash(true, into: &hasher)
+            hash(lastUpdated.timeIntervalSinceReferenceDate.bitPattern, into: &hasher)
+        } else {
+            hash(false, into: &hasher)
+        }
+        hash(script.updatesAutomatically, into: &hasher)
+        hash(script.category.rawValue, into: &hasher)
+        hash(script.localImportIdentity, into: &hasher)
+    }
     private var contentMutationRevisions: [UUID: UInt64] = [:]
     private var userScriptsPendingPersistence = Set<UUID>()
 
@@ -908,20 +997,64 @@ public class UserScriptManager: ObservableObject {
         }
     }
 
+    private struct DirectoryStamp: Equatable {
+        let device: Int32
+        let inode: UInt64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+
+        static func capture(at url: URL) -> DirectoryStamp? {
+            var info = stat()
+            guard stat(url.path, &info) == 0 else { return nil }
+            return DirectoryStamp(
+                device: info.st_dev,
+                inode: UInt64(info.st_ino),
+                mtimeSec: info.st_mtimespec.tv_sec,
+                mtimeNsec: info.st_mtimespec.tv_nsec,
+                ctimeSec: info.st_ctimespec.tv_sec,
+                ctimeNsec: info.st_ctimespec.tv_nsec
+            )
+        }
+    }
+
+    private struct ExecutionRefreshState: Equatable {
+        let dataRevision: UInt64
+        let directories: [URL]
+        let directoryStamps: [DirectoryStamp?]
+    }
+
     /// Reloads the authoritative userscript records after another process may have
     /// changed the shared container. Execution authorization must use this boundary,
     /// rather than relying on this process's cached array or revision counter.
     public func refreshFromDiskForExecution() async {
         await waitUntilReady()
-        _ = await dataManager.refreshFromDiskIfModified()
+        let didRefreshData = await dataManager.refreshFromDiskIfModified()
+        let directories = Self.scriptsDirectoryURLs()
+        let refreshState = ExecutionRefreshState(
+            dataRevision: dataManager.appDataRevision,
+            directories: directories,
+            directoryStamps: directories.map(DirectoryStamp.capture(at:))
+        )
+        if !didRefreshData, lastExecutionRefreshState == refreshState {
+            return
+        }
+        let generationBeforeHydrate = userScriptsChangeGeneration
         let diskScripts = dataManager.getUserScripts(includePersistedContent: true)
         let hydratedScripts = await hydrateUserScriptsFromDisk(
             diskScripts,
             includeResources: true,
             hydrateDisabled: false
         )
-        guard areUserScriptsEqual(userScripts, hydratedScripts) == false else { return }
-        userScripts = hydratedScripts
+        let generationAfterAwait = userScriptsChangeGeneration
+        if areUserScriptsEqual(userScripts, hydratedScripts) == false {
+            userScripts = hydratedScripts
+        }
+        if generationAfterAwait == generationBeforeHydrate,
+           dataManager.appDataRevision == refreshState.dataRevision {
+            lastExecutionRefreshState = refreshState
+        }
     }
 
     private func scheduleSyncFromDataManager() {
@@ -1128,10 +1261,7 @@ public class UserScriptManager: ObservableObject {
 
     nonisolated private static let compiledStyleSidecarSuffix = ".user.css.compiled.v1.json"
 
-    nonisolated private static func scriptsDirectoryURLs() -> [URL] {
-        #if DEBUG
-        if let scriptsDirectoryOverrideForTesting { return [scriptsDirectoryOverrideForTesting] }
-        #endif
+    nonisolated private static let defaultScriptsDirectoryURLs: [URL] = {
         var urls: [URL] = []
         if let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: GroupIdentifier.shared.value)?.appendingPathComponent("userscripts") {
             urls.append(group)
@@ -1140,6 +1270,13 @@ public class UserScriptManager: ObservableObject {
             urls.append(fallback)
         }
         return urls
+    }()
+
+    nonisolated private static func scriptsDirectoryURLs() -> [URL] {
+        #if DEBUG
+        if let scriptsDirectoryOverrideForTesting { return [scriptsDirectoryOverrideForTesting] }
+        #endif
+        return defaultScriptsDirectoryURLs
     }
 
     nonisolated private static func compiledStyleURL(scriptID: UUID, directory: URL) -> URL {
