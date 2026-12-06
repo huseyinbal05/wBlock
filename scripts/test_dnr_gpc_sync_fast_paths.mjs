@@ -1,4 +1,4 @@
-// Tests for DNR (60s) version-first fast path and GPC (5s) sync fast path.
+// Tests for DNR (60s) version-first fast path and GPC / No Autoplay (30s) sync fast paths.
 //
 // Loads both extension-src/background.js and the generated artifact
 // wBlock Scripts (iOS)/Resources/background.js with a stubbed browser API.
@@ -63,6 +63,7 @@ const createHarness = ({
   throwOnNextUpdateDynamic = false,
   onGetDynamicRules = null,
   onGetRegisteredScripts = null,
+  onIsRegexSupported = null,
   onNativeMessage
 }) => {
   let installedRules = dynamicRules.slice();
@@ -164,8 +165,9 @@ const createHarness = ({
         return installedRules.slice();
       },
       getSessionRules: async () => sessionRules.slice(),
-      isRegexSupported: async () => {
+      isRegexSupported: async options => {
         state.isRegexSupportedCalls += 1;
+        if (onIsRegexSupported) return onIsRegexSupported(options);
         return { isSupported: true };
       },
       updateDynamicRules: async update => {
@@ -222,13 +224,15 @@ const fallbackNativeReply = msg => {
 };
 
 for (const [label, source] of [["extension-src", canonicalSource], ["minified bundle", bundleSource]]) {
-  // 1. GPC 5s sync optimization & edge cases
+  // 1. GPC & No Autoplay 30s sync optimizations & edge cases
   await withMockEnv(async env => {
     let gpcEnabled = true;
+    let noAutoplayActive = false;
     const h = createHarness({
       source,
       onNativeMessage: msg => {
         if (msg.action === "getGlobalPrivacyControlState") return { enabled: gpcEnabled };
+        if (msg.action === "getNoAutoplayState") return { active: noAutoplayActive };
         if (msg.action === "getRemoveParamDNRRules") return { ok: true, version: "v0", count: 0, rules: [], ruleIdBase: 1500000, ruleIdLimit: 1650000 };
         if (msg.action === "getBlockedCountDNRRules") return { ok: true, enabled: false, version: "", count: 0, rules: [] };
         return fallbackNativeReply(msg);
@@ -240,47 +244,63 @@ for (const [label, source] of [["extension-src", canonicalSource], ["minified bu
     check(`[${label}] GPC startup installs rule 1700000`,
       h.state.getInstalledRules().some(r => r.id === 1700000));
 
-    // Warm 5s ticks with unchanged enabled=true should do ZERO getDynamicRules / getRegisteredContentScripts
+    // At 6s (< 30s), neither GPC nor No Autoplay polls native state.
     h.resetCounters();
     env.advanceMs(6000);
     await h.triggerMessage();
-    check(`[${label}] GPC warm unchanged tick skips getDynamicRules`, h.state.getDynamicRulesCalls.length === 0);
-    check(`[${label}] GPC warm unchanged tick skips getRegisteredContentScripts`, h.state.getRegisteredScriptsCalls.length === 0);
+    check(`[${label}] GPC 6s tick is throttled (no getGlobalPrivacyControlState native message)`,
+      !h.state.nativeMessages.some(m => m.action === "getGlobalPrivacyControlState"));
+    check(`[${label}] No Autoplay 6s tick is throttled (no getNoAutoplayState native message)`,
+      !h.state.nativeMessages.some(m => m.action === "getNoAutoplayState"));
 
-    // Toggle enabled: true -> false
-    gpcEnabled = false;
+    // Warm 30s ticks with unchanged enabled=true / active=false should do ZERO getDynamicRules / getRegisteredContentScripts
     h.resetCounters();
-    env.advanceMs(6000);
+    env.advanceMs(25000);
+    await h.triggerMessage();
+    check(`[${label}] GPC warm unchanged tick skips getDynamicRules`, h.state.getDynamicRulesCalls.length === 0);
+    check(`[${label}] GPC/NoAutoplay warm unchanged tick skips getRegisteredContentScripts`, h.state.getRegisteredScriptsCalls.length === 0);
+
+    // Toggle enabled: true -> false, and No Autoplay false -> true
+    gpcEnabled = false;
+    noAutoplayActive = true;
+    h.resetCounters();
+    env.advanceMs(31000);
     await h.triggerMessage();
     check(`[${label}] GPC toggle false removes rule 1700000`,
       !h.state.getInstalledRules().some(r => r.id === 1700000));
+    check(`[${label}] No Autoplay toggle true checks registered scripts and installs`,
+      h.state.getRegisteredScriptsCalls.some(f => f?.ids?.[0] === "wblock-no-autoplay"));
 
-    // Subsequent warm 5s tick while false does zero getDynamicRules
+    // Subsequent warm 30s tick while false/true does zero getDynamicRules and zero getRegisteredContentScripts
     h.resetCounters();
-    env.advanceMs(6000);
+    env.advanceMs(31000);
     await h.triggerMessage();
     check(`[${label}] GPC warm false tick skips getDynamicRules`, h.state.getDynamicRulesCalls.length === 0);
+    check(`[${label}] No Autoplay warm unchanged tick skips getRegisteredContentScripts`,
+      !h.state.getRegisteredScriptsCalls.some(f => f?.ids?.[0] === "wblock-no-autoplay"));
 
-    // Update failure must NOT cache lastSyncedGPCEnabled so next 5s tick retries
+    // Update failure must NOT cache lastSyncedGPCEnabled so next 30s tick retries
     gpcEnabled = true;
     h.state.throwOnNextUpdateDynamic = true;
-    env.advanceMs(6000);
+    env.advanceMs(31000);
     await h.triggerMessage();
     check(`[${label}] GPC failed update does not install rule`,
       !h.state.getInstalledRules().some(r => r.id === 1700000));
 
     h.resetCounters();
-    env.advanceMs(6000);
+    env.advanceMs(31000);
     await h.triggerMessage();
     check(`[${label}] GPC retries after error and installs rule`,
       h.state.getInstalledRules().some(r => r.id === 1700000));
 
-    // onInstalled resets GPC & DNR caches and re-verifies immediately
+    // onInstalled resets GPC, No Autoplay & DNR caches and re-verifies immediately
     h.resetCounters();
     for (const listener of h.state.onInstalledListeners) listener();
     await flush();
     check(`[${label}] GPC onInstalled triggers filtered getDynamicRules re-verification`,
       h.state.getDynamicRulesCalls.some(args => args.length === 1 && args[0]?.ruleIds?.[0] === 1700000));
+    check(`[${label}] No Autoplay onInstalled resets cache and re-verifies registered scripts`,
+      h.state.getRegisteredScriptsCalls.some(f => f?.ids?.[0] === "wblock-no-autoplay"));
   });
 
   // 2. Older Safari fallback when getDynamicRules({ ruleIds }) throws
@@ -420,6 +440,60 @@ for (const [label, source] of [["extension-src", canonicalSource], ["minified bu
     check(`[${label}] Runtime capability change bypasses Fast Path 2 and updates runtimeKey`,
       hUpgrade.state.isRegexSupportedCalls > 0
         && hUpgrade.state.storage.wblockRemoveParamDNRVersion.runtimeKey === "25000:18.4");
+
+    // Blocked-count-only version change reuses installed removeparam trackedRules without re-fetching or regex-checking
+    rpVer = "rp-v2";
+    bcEnabled = true;
+    bcVer = "bc-v2";
+    bcRules = [makeCountRule(1660000), makeCountRule(1660001), makeCountRule(1660002)];
+    hUpgrade.resetCounters();
+    env.advanceMs(61_000);
+    await hUpgrade.triggerMessage();
+    const bcOnlyRpCalls = hUpgrade.state.nativeMessages.filter(m => m.action === "getRemoveParamDNRRules");
+    check(`[${label}] Blocked-count-only update skips extra getRemoveParamDNRRules chunks and isRegexSupported`,
+      bcOnlyRpCalls.length === 1 && bcOnlyRpCalls[0].knownVersion === "rp-v2"
+        && hUpgrade.state.isRegexSupportedCalls === 0);
+    check(`[${label}] Blocked-count-only update swaps only count rules while preserving removeparam rules`,
+      hUpgrade.state.updateDynamicRulesCalls.every(call =>
+        (call.removeRuleIds || []).every(id => id >= 1660000 && id < 1700000)
+        && (call.addRules || []).every(r => r.id >= 1660000 && r.id < 1700000))
+        && hUpgrade.state.getInstalledRules().filter(r => r.id >= 1500000 && r.id < 1650000).length === 260
+        && hUpgrade.state.getInstalledRules().filter(r => r.id >= 1660000 && r.id < 1700000).length === 3);
+  });
+
+  // 3b. prepareRemoveParamRulesForRuntime deduplicates regex checks and runs them concurrently
+  await withMockEnv(async () => {
+    const dupRules = [
+      { id: 1500000, priority: 1, action: { type: "redirect", redirect: { regexSubstitution: "\\1" } }, condition: { regexFilter: "^https://dup1\\.example/(.*)" } },
+      { id: 1500001, priority: 1, action: { type: "redirect", redirect: { regexSubstitution: "\\1" } }, condition: { regexFilter: "^https://dup1\\.example/(.*)" } },
+      { id: 1500002, priority: 1, action: { type: "redirect", redirect: { regexSubstitution: "\\1" } }, condition: { regexFilter: "^https://dup2\\.example/(.*)" } },
+      { id: 1500003, priority: 1, action: { type: "redirect", redirect: { regexSubstitution: "\\1" } }, condition: { regexFilter: "^https://dup2\\.example/(.*)" } },
+    ];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const h = createHarness({
+      source,
+      onIsRegexSupported: async () => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise(resolve => setTimeout(resolve, 10));
+        inFlight -= 1;
+        return { isSupported: true };
+      },
+      onNativeMessage: msg => {
+        if (msg.action === "getGlobalPrivacyControlState") return { enabled: false };
+        if (msg.action === "getRemoveParamDNRRules") {
+          return { ok: true, version: "dup-v1", count: dupRules.length, rules: msg.offset === 0 ? dupRules : [], ruleIdBase: 1500000, ruleIdLimit: 1650000 };
+        }
+        if (msg.action === "getBlockedCountDNRRules") return { ok: true, enabled: false, version: "", count: 0, rules: [] };
+        return fallbackNativeReply(msg);
+      }
+    });
+    await flush();
+    check(`[${label}] prepareRemoveParamRulesForRuntime deduplicates identical regexOptions (${h.state.isRegexSupportedCalls} === 2)`,
+      h.state.isRegexSupportedCalls === 2);
+    check(`[${label}] prepareRemoveParamRulesForRuntime checks unique regexes concurrently (maxInFlight=${maxInFlight})`,
+      maxInFlight === 2 && h.state.getInstalledRules().filter(r => r.id >= 1500000 && r.id < 1650000).length === 4);
   });
 
   // 4. Backwards compatibility with native mocks ignoring knownVersion

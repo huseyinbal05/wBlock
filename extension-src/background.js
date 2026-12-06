@@ -395,9 +395,9 @@
           } catch (_) {}
           return true;
         }, args: [filters] });
-        if (applied?.result) return true;
+        if (applied?.result) return [];
         const loaded = await executeInFrame({ target, world, files: ['procedural.js'], injectImmediately: true });
-        if (!loaded) return false;
+        if (!loaded) return filters;
         const done = await executeInFrame({ target, world, func: filters => {
           if (!globalThis.wbeProcedural) return false;
           try {
@@ -405,11 +405,10 @@
           } catch (_) {}
           return true;
         }, args: [filters] });
-        return done?.result === true;
+        return done?.result === true ? [] : filters;
       })());
     }
-    const results = await Promise.all(jobs);
-    return results.every(Boolean);
+    return (await Promise.all(jobs)).flat();
   };
   const applyConfiguration = (tabId, frameId, configuration, url) => {
     const target = { tabId, frameIds: [frameId] };
@@ -424,7 +423,10 @@
           logError('[wBlock] Failed to apply configuration in target', target, 'error', result.reason);
         }
       }
-      return results[0].status === 'fulfilled' ? results[0].value : (configuration.scriptlets || []);
+      return {
+        failedScriptlets: results[0].status === 'fulfilled' ? results[0].value : (configuration.scriptlets || []),
+        insertResult: results[1].status === 'fulfilled' ? results[1].value : { state: 'error' }
+      };
     });
   };
   /**
@@ -568,6 +570,7 @@
   const CONFIG_REVALIDATE_INTERVAL_MS = 5000;
   const configValidatedAt = new Map();
   const recentNativeReads = new Map();
+  const pendingConfigurationRequests = new Map();
   const isConfigFresh = key => Date.now() - (configValidatedAt.get(key) || 0) < CONFIG_REVALIDATE_INTERVAL_MS;
   // A lookup that was in flight when state changed must not start a window.
   let nativeStateEpoch = 0;
@@ -576,6 +579,7 @@
     nativeStateEpoch += 1;
     configValidatedAt.clear();
     recentNativeReads.clear();
+    pendingConfigurationRequests.clear();
   };
   // Mutations end the window when sent and again when done, so reads that
   // overlapped them are not shared either.
@@ -721,7 +725,18 @@
    * @param topUrl - Top-level page URL (to distinguish between frames)
    * @returns The cache key.
    */
-  const cacheKey = (url, topUrl) => `${url}#${topUrl ?? ''}`;
+  const stripUrlFragment = url => {
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return url || '';
+    const hashIndex = url.indexOf('#');
+    return hashIndex === -1 ? url : url.slice(0, hashIndex);
+  };
+  const withUrlFragment = (baseUrl, sourceUrl) => {
+    if (typeof baseUrl !== 'string') return baseUrl;
+    const hashIndex = typeof sourceUrl === 'string' ? sourceUrl.indexOf('#') : -1;
+    const cleanBase = stripUrlFragment(baseUrl);
+    return hashIndex === -1 ? cleanBase : `${cleanBase}${sourceUrl.slice(hashIndex)}`;
+  };
+  const cacheKey = (url, topUrl) => `${stripUrlFragment(url)}#${stripUrlFragment(topUrl)}`;
   // Native lookup also refreshes the bounded configuration cache.
   const requestConfiguration = async (request, url, topUrl) => {
     const generation = configurationGeneration;
@@ -839,7 +854,6 @@
   });
   browser.tabs.onRemoved?.addListener(id => popupCandidates.delete(id));
 
-  const pendingConfigurationRequests = new Map();
   const requestConfigurationCoalesced = (request, url, topUrl) => {
     const key = cacheKey(url, topUrl);
     const pending = pendingConfigurationRequests.get(key);
@@ -859,8 +873,11 @@
     // both in one native request; cache only the configuration. A bfcache restore
     // takes the same path, so a page cached before a settings change does not
     // bring back rules the change has already retired.
-    if (message.includeUserScripts || authoritative) {
+    if (message.includeUserScripts) {
       return { configuration: await requestConfiguration(message, url, topUrl), fromCache: false };
+    }
+    if (authoritative) {
+      return { configuration: await requestConfigurationCoalesced(message, url, topUrl), fromCache: false };
     }
     await configCacheHydration;
     const key = cacheKey(url, topUrl);
@@ -895,13 +912,14 @@
     includeContent: true,
     maxInlineContentBytes: 512 * 1024
   });
-  browser.tabs.onUpdated?.addListener((_id, change) => {
-    if (change.url && /^https?:\/\//i.test(change.url)) {
+  browser.tabs.onUpdated?.addListener((_id, change, tab) => {
+    if (change.url && /^https?:\/\//i.test(change.url) && (change.status === "loading" || tab?.status === "loading") && !isCloudflareChallengeURL(change.url)) {
+      const prewarmUrl = stripUrlFragment(change.url);
       // Warm the top-frame lookup while the HTML response is still in flight
       // so InitContentScript hits memory with zero native hops.
       void getConfiguration(
-        frameLookupMessage({ url: change.url, frameId: 0 }, false),
-        change.url,
+        frameLookupMessage({ url: prewarmUrl, frameId: 0 }, false),
+        prewarmUrl,
         undefined
       ).catch(() => {});
     }
@@ -965,9 +983,13 @@
     }
     // Preserve native state on both response paths. Cached state is never used;
     // it is replaced with the result of the priority state lookup above.
+    const applies = !(fromCache
+      ? (cachedBlockingState.disabled || cachedBlockingState.paused)
+      : (configuration.disabled === true || configuration.paused === true));
     const response = {
       type: MessageType.InitContentScript,
       ...(message.includeUserScripts ? { userScripts: message.userScripts, userScriptsError: message.userScriptsError, zapper: message.zapper } : {}),
+      ...(applies && !topUrl && typeof configuration.cleanUrl === "string" ? { cleanUrl: withUrlFragment(configuration.cleanUrl, url) } : {}),
       ...(fromCache
         ? cachedBlockingState
         : typeof configuration.disabled === "boolean"
@@ -975,8 +997,6 @@
           ? { disabled: configuration.disabled, paused: configuration.paused }
           : {})
     };
-    // Rules served from cache under an inert state are not applied.
-    const applies = !fromCache || !(cachedBlockingState.disabled || cachedBlockingState.paused);
     return { configuration, response, applies };
   };
   // Re-applies only the page's styles and hides to a restored bfcache page. No
@@ -1293,6 +1313,8 @@
   const FEATURE_SYNC_REVALIDATE_INTERVAL_MS = 30000;
   let noAutoplaySync = Promise.resolve();
   let lastNoAutoplaySync = 0;
+  let lastSyncedNoAutoplayActive = null;
+  let noAutoplaySyncEpoch = 0;
   // Without registration, the last state this background saw stands in; the
   // first one seen is not a change, or every wake would inject into all tabs.
   // A forced (popup) sync always backfills, since the popup may have woken it.
@@ -1301,23 +1323,31 @@
     if (!force && Date.now() - lastNoAutoplaySync < FEATURE_SYNC_REVALIDATE_INTERVAL_MS) return noAutoplaySync;
     lastNoAutoplaySync = Date.now();
     noAutoplaySync = noAutoplaySync.then(async () => {
+      const epoch = noAutoplaySyncEpoch;
       const active = await isNoAutoplayActive();
-      if (active === null) return;
+      if (active === null || epoch !== noAutoplaySyncEpoch) return;
+      if (!force && lastSyncedNoAutoplayActive === active) return;
+      lastSyncedNoAutoplayActive = null;
       const ids = [NO_AUTOPLAY_SCRIPT.id];
       const installedScripts = canRegisterNoAutoplay
         ? await browser.scripting.getRegisteredContentScripts({ ids })
         : [];
+      if (epoch !== noAutoplaySyncEpoch) return;
       const loaded = canRegisterNoAutoplay
         ? installedScripts.length > 0
         : !force && (noAutoplayLoaded ?? active);
       const scriptCurrent = !canRegisterNoAutoplay || !active
         || (loaded && sameStringList(installedScripts[0]?.excludeMatches, NO_AUTOPLAY_SCRIPT.excludeMatches));
       noAutoplayLoaded = active;
-      if (active === loaded && scriptCurrent) return;
+      if (active === loaded && scriptCurrent) {
+        lastSyncedNoAutoplayActive = active;
+        return;
+      }
       if (canRegisterNoAutoplay) {
         if (loaded) await browser.scripting.unregisterContentScripts({ ids });
         if (active) await browser.scripting.registerContentScripts([NO_AUTOPLAY_SCRIPT]);
       }
+      if (epoch === noAutoplaySyncEpoch) lastSyncedNoAutoplayActive = active;
       if (!active || loaded) return;
       // Registration only reaches documents that start later. Not awaited, so
       // the popup's reply does not wait on every tab.
@@ -1326,7 +1356,10 @@
           injectNoAutoplay({ tabId: tab.id, allFrames: true });
         }
       }), () => {});
-    }).catch(error => console.warn("[wBlock] No Autoplay setup failed:", error));
+    }).catch(error => {
+      lastSyncedNoAutoplayActive = null;
+      console.warn("[wBlock] No Autoplay setup failed:", error);
+    });
     return noAutoplaySync;
   };
   // Userscripts and Element Zapper rule-applier scripts load only while enabled
@@ -1596,7 +1629,7 @@
   const syncGlobalPrivacyControl = () => {
     const dnr = browser.declarativeNetRequest;
     if (!canRegisterNoAutoplay || !dnr || typeof dnr.getDynamicRules !== "function") return gpcSync;
-    if (Date.now() - lastGPCSync < CONFIG_REVALIDATE_INTERVAL_MS) return gpcSync;
+    if (Date.now() - lastGPCSync < FEATURE_SYNC_REVALIDATE_INTERVAL_MS) return gpcSync;
     lastGPCSync = Date.now();
     gpcSync = gpcSync.then(async () => {
       const epoch = gpcSyncEpoch;
@@ -1681,7 +1714,6 @@
           cache.clear();
           dynamicMutationEpoch += 1;
           forgetRecentNativeState();
-          pendingConfigurationRequests.clear();
           await clearPersistedConfigCache();
           await clearWarmProcedural();
         }
@@ -1777,7 +1809,6 @@
       dynamicMutationEpoch += 1;
       forgetRecentNativeState();
       engineTimestamp = 0;
-      pendingConfigurationRequests.clear();
       await Promise.all([
         clearPersistedConfigCache(),
         clearDocumentStartSessionCache(),
@@ -2144,6 +2175,24 @@
       if (isCloudflareChallengeURL(sender && sender.url)) return { restored: false, state: "inactive" };
       return restoreFrameStyles(sender);
     }
+    if (message && message.action === "wblock:injectFallback") {
+      const tabId = sender.tab && sender.tab.id;
+      const scriptlets = Array.isArray(message.scriptlets) ? message.scriptlets : [];
+      const procedural = Array.isArray(message.procedural) ? message.procedural : [];
+      if (!tabId || (!scriptlets.length && !procedural.length) || isCloudflareChallengeURL(sender.url)) {
+        return { injected: false, failedScriptlets: scriptlets, failedProcedural: procedural };
+      }
+      const target = { tabId, frameIds: [sender.frameId ?? 0] };
+      const [failedScriptlets, failedProcedural] = await Promise.all([
+        scriptlets.length > 0 ? runScriptlets(target, scriptlets, sender.url) : Promise.resolve([]),
+        procedural.length > 0 ? applyProcedural(target, procedural) : Promise.resolve([])
+      ]);
+      return {
+        injected: failedScriptlets.length === 0 && failedProcedural.length === 0,
+        failedScriptlets,
+        failedProcedural
+      };
+    }
     if (message && message.action === "wblock:injectScriptlets") {
       const tabId = sender.tab && sender.tab.id;
       if (!tabId || !Array.isArray(message.scriptlets) || isCloudflareChallengeURL(sender.url)) return { injected: false };
@@ -2153,8 +2202,8 @@
     if (message && message.action === "wblock:injectProcedural") {
       const tabId = sender.tab && sender.tab.id;
       if (!tabId || !Array.isArray(message.procedural) || isCloudflareChallengeURL(sender.url)) return { injected: false };
-      const injected = await applyProcedural({ tabId, frameIds: [sender.frameId ?? 0] }, message.procedural);
-      return { injected };
+      const failedProcedural = await applyProcedural({ tabId, frameIds: [sender.frameId ?? 0] }, message.procedural);
+      return { injected: failedProcedural.length === 0, failedProcedural };
     }
     if (message && message.action === "validateUserScriptExecutions") {
       try {
@@ -2247,8 +2296,11 @@
       if (applies) {
         // Retry only failed scriptlets; CSS and completed hooks stay applied.
         try {
-          const failedScriptlets = await applyConfiguration(tabId, frameId, configuration, url);
+          const { failedScriptlets, insertResult } = await applyConfiguration(tabId, frameId, configuration, url);
           if (failedScriptlets.length > 0) response.payload = { scriptlets: failedScriptlets };
+          if (insertResult && insertResult.state !== "error") {
+            response.hasFrameStyles = insertResult.state === "applied";
+          }
         } catch (error) {
           if (!isSkippedTarget(error)) {
             logError('[wBlock] Failed to apply configuration for ', url, String(error && error.message ? error.message : error));
@@ -2724,16 +2776,15 @@
         if (!tab) {
           return;
         }
-        if (changeInfo && (changeInfo.status === "loading" || typeof changeInfo.url === "string")) {
+        if (changeInfo?.status === "loading") {
           menuCommandsByTab.delete(tab.id);
-          actionUiStateByTab.delete(tab.id);
           contentScriptSeenByTab.delete(tab.id);
         }
-        if (changeInfo && changeInfo.status && changeInfo.status !== "complete" && !changeInfo.url) {
+        if (changeInfo?.status !== "complete" && typeof changeInfo?.url !== "string") {
           return;
         }
         syncActionStateForTab(tab);
-        if (changeInfo && changeInfo.status === "complete") {
+        if (changeInfo.status === "complete") {
           void replaceShutOutTab(tab).catch(error => console.warn("[wBlock] Failed to replace a tab Safari shut wBlock out of:", error));
           maybeRefreshUserScripts().then(maybeStageFilterUpdates);
         }
@@ -2762,6 +2813,7 @@
         actionUiStateByTab.delete(tabId);
         actionSyncGenerationByTab.delete(tabId);
         contentScriptSeenByTab.delete(tabId);
+        replacementTabs.delete(tabId);
         menuCommandsByTab.delete(tabId);
       });
     }
@@ -3044,8 +3096,10 @@
       // Without an exact legacy exception, keep query parameters untouched.
       prepared = lostProtection ? [] : legacyRules.filter(Boolean);
     }
-    const checked = [];
     const { major: safariVersion, minor } = parseSafariVersion();
+    const canCheckRegex = typeof dnr.isRegexSupported === "function";
+    const uniqueRegexOptions = new Map();
+    const pendingRules = [];
     for (const rule of prepared) {
       // WebKit added regexSubstitution in Safari 17.0, initiatorDomains in 18.4,
       // and requestMethods in 26, independently of the 16.4 quota constant.
@@ -3055,23 +3109,47 @@
       const methodSupported = !rule.condition?.requestMethods || safariVersion >= 26;
       const initiatorSupported = !(rule.condition?.initiatorDomains || rule.condition?.excludedInitiatorDomains) ||
         safariVersion > 18 || (safariVersion === 18 && minor >= 4);
-      const regex = rule.condition?.regexFilter;
-      const regexOptions = {
-        regex,
-        isCaseSensitive: rule.condition?.isUrlFilterCaseSensitive === true,
-        ...(hasRegexSubstitution ? { requireCapturing: true } : {})
-      };
-      const supported = regexSubstitutionSupported && methodSupported && initiatorSupported &&
-        (!regex || typeof dnr.isRegexSupported !== "function" ||
-          (await dnr.isRegexSupported(regexOptions)).isSupported);
-      if (!supported) {
+      if (!regexSubstitutionSupported || !methodSupported || !initiatorSupported) {
         const reason = !regexSubstitutionSupported ? "Safari regexSubstitution unavailable"
           : !methodSupported ? "Safari requestMethods unavailable"
-          : !initiatorSupported ? "Safari initiatorDomains unavailable"
-          : "Safari regex compiler";
+          : "Safari initiatorDomains unavailable";
         logSupportDiagnostic({ event: "dnr_rule_unsupported", id: rule.id, reason });
         if (rule.action?.type === "allow") return { prepared: [], reportedLimit: 0 };
-      } else { checked.push(rule); }
+        continue;
+      }
+      const regex = rule.condition?.regexFilter;
+      let regexKey = null;
+      if (regex && canCheckRegex) {
+        const isCaseSensitive = rule.condition?.isUrlFilterCaseSensitive === true;
+        regexKey = `${isCaseSensitive ? 1 : 0}:${hasRegexSubstitution ? 1 : 0}:${regex}`;
+        if (!uniqueRegexOptions.has(regexKey)) {
+          uniqueRegexOptions.set(regexKey, {
+            regex,
+            isCaseSensitive,
+            ...(hasRegexSubstitution ? { requireCapturing: true } : {})
+          });
+        }
+      }
+      pendingRules.push({ rule, regexKey });
+    }
+    const regexSupportByKey = new Map();
+    if (uniqueRegexOptions.size > 0) {
+      const entries = [...uniqueRegexOptions.entries()];
+      const results = await Promise.all(
+        entries.map(([, options]) => Promise.resolve(dnr.isRegexSupported(options)).then(result => result?.isSupported === true))
+      );
+      for (let i = 0; i < entries.length; i += 1) {
+        regexSupportByKey.set(entries[i][0], results[i]);
+      }
+    }
+    const checked = [];
+    for (const { rule, regexKey } of pendingRules) {
+      if (regexKey !== null && !regexSupportByKey.get(regexKey)) {
+        logSupportDiagnostic({ event: "dnr_rule_unsupported", id: rule.id, reason: "Safari regex compiler" });
+        if (rule.action?.type === "allow") return { prepared: [], reportedLimit: 0 };
+      } else {
+        checked.push(rule);
+      }
     }
     return { prepared: checked, reportedLimit: modernConditionSupport ? Math.floor(reported) : REMOVE_PARAM_DNR_OLD_SAFARI_FALLBACK_LIMIT };
   };
@@ -3117,14 +3195,16 @@
       : [];
     const trackedRules = dynamicRules.filter(rule => rule && rule.id >= rpHeader.ruleIdBase && rule.id < rpHeader.ruleIdLimit);
     const trackedCountRules = dynamicRules.filter(rule => rule && rule.id >= BLOCKED_COUNT_DNR_ID_BASE && rule.id < BLOCKED_COUNT_DNR_ID_LIMIT);
-    const storedMatchesHeaders = storedState && typeof storedState === "object"
+    const removeParamReusable = storedState && typeof storedState === "object"
       && storedState.version === rpHeader.version
       && typeof storedState.count === "number"
       && storedState.runtimeKey === runtimeKey
-      && (!bcHeader || (storedState.countVersion === bcHeader.countVersion && typeof storedState.countCount === "number"));
-    if (storedMatchesHeaders
-      && trackedRules.length === storedState.count
-      && (!bcHeader || trackedCountRules.length === storedState.countCount)) {
+      && trackedRules.length === storedState.count;
+    const blockedCountMatchesStored = !bcHeader || (storedState && typeof storedState === "object"
+      && storedState.countVersion === bcHeader.countVersion
+      && typeof storedState.countCount === "number"
+      && trackedCountRules.length === storedState.countCount);
+    if (removeParamReusable && blockedCountMatchesStored) {
       if (bcHeader) {
         await browser.declarativeNetRequest.setExtensionActionOptions({
           displayActionCountAsBadgeText: bcHeader.enabled
@@ -3134,36 +3214,58 @@
       await finishVerified(rpHeader.version, bcHeader ? bcHeader.countVersion : storedState.countVersion, installedRedirects);
       return;
     }
-    const loaded = await loadRemoveParamDNRRules(rpHeader);
-    const { version, ruleIdBase, ruleIdLimit, rules } = loaded;
     const unrelatedDynamicCount = Math.max(0, dynamicRules.length - trackedRules.length - trackedCountRules.length);
     const sessionRules = typeof browser.declarativeNetRequest.getSessionRules === "function"
       ? await browser.declarativeNetRequest.getSessionRules()
       : [];
-    const { prepared, reportedLimit } = await prepareRemoveParamRulesForRuntime(rules);
-    const availableCapacity = Math.max(0, Math.min(
-      ruleIdLimit - ruleIdBase,
-      reportedLimit - unrelatedDynamicCount - sessionRules.length
-    ));
-    const protectiveRules = prepared.filter(rule => rule && rule.action && rule.action.type === "allow");
-    const redirectRules = prepared.filter(rule => !rule || !rule.action || rule.action.type !== "allow");
-    // Resource replacements, URL transforms, and generic cleaning survive before
-    // narrowly scoped rules. Keep every exception, and budget WebKit's expanded content rules too.
-    const rank = rule => (rule.action?.redirect?.extensionPath || typeof rule.action?.redirect?.regexSubstitution === "string") ? 2 :
-      (!rule.condition?.domains && !rule.condition?.requestDomains &&
-       (!rule.condition?.urlFilter || rule.condition.urlFilter.startsWith("^")) ? 1 : 0);
-    redirectRules.sort((a, b) => rank(b) - rank(a));
-    let translatedBudget = DNR_TRANSLATED_RULE_BUDGET - sessionRules.reduce((n, r) => n + translatedRuleCost(r), 0);
-    let byteBudget = 8 * 1024 * 1024; // Our memory budget, not a Safari per-rule limit.
-    let installRules = [];
-    const utf8Encoder = new TextEncoder();
-    for (const rule of protectiveRules.concat(redirectRules)) {
-      const cost = translatedRuleCost(rule), bytes = utf8Encoder.encode(JSON.stringify(rule)).length;
-      if (installRules.length >= availableCapacity || cost > translatedBudget || bytes > byteBudget) {
-        if (rule.action?.type === "allow") { installRules = []; break; }
-        continue;
+    let version;
+    let ruleIdBase;
+    let ruleIdLimit;
+    let generatedCount;
+    let reportedLimit;
+    let installRules;
+    if (removeParamReusable) {
+      version = rpHeader.version;
+      ruleIdBase = rpHeader.ruleIdBase;
+      ruleIdLimit = rpHeader.ruleIdLimit;
+      generatedCount = rpHeader.count;
+      const reported = Number(browser.declarativeNetRequest.MAX_NUMBER_OF_DYNAMIC_AND_SESSION_RULES);
+      reportedLimit = Number.isFinite(reported) && reported > 0 ? Math.floor(reported) : REMOVE_PARAM_DNR_OLD_SAFARI_FALLBACK_LIMIT;
+      installRules = trackedRules.slice();
+    } else {
+      const loaded = await loadRemoveParamDNRRules(rpHeader);
+      version = loaded.version;
+      ruleIdBase = loaded.ruleIdBase;
+      ruleIdLimit = loaded.ruleIdLimit;
+      const rules = loaded.rules;
+      generatedCount = rules.length;
+      const preparedResult = await prepareRemoveParamRulesForRuntime(rules);
+      reportedLimit = preparedResult.reportedLimit;
+      const prepared = preparedResult.prepared;
+      const availableCapacity = Math.max(0, Math.min(
+        ruleIdLimit - ruleIdBase,
+        reportedLimit - unrelatedDynamicCount - sessionRules.length
+      ));
+      const protectiveRules = prepared.filter(rule => rule && rule.action && rule.action.type === "allow");
+      const redirectRules = prepared.filter(rule => !rule || !rule.action || rule.action.type !== "allow");
+      // Resource replacements, URL transforms, and generic cleaning survive before
+      // narrowly scoped rules. Keep every exception, and budget WebKit's expanded content rules too.
+      const rank = rule => (rule.action?.redirect?.extensionPath || typeof rule.action?.redirect?.regexSubstitution === "string") ? 2 :
+        (!rule.condition?.domains && !rule.condition?.requestDomains &&
+         (!rule.condition?.urlFilter || rule.condition.urlFilter.startsWith("^")) ? 1 : 0);
+      redirectRules.sort((a, b) => rank(b) - rank(a));
+      let translatedBudget = DNR_TRANSLATED_RULE_BUDGET - sessionRules.reduce((n, r) => n + translatedRuleCost(r), 0);
+      let byteBudget = 8 * 1024 * 1024; // Our memory budget, not a Safari per-rule limit.
+      installRules = [];
+      const utf8Encoder = new TextEncoder();
+      for (const rule of protectiveRules.concat(redirectRules)) {
+        const cost = translatedRuleCost(rule), bytes = utf8Encoder.encode(JSON.stringify(rule)).length;
+        if (installRules.length >= availableCapacity || cost > translatedBudget || bytes > byteBudget) {
+          if (rule.action?.type === "allow") { installRules = []; break; }
+          continue;
+        }
+        installRules.push(rule); translatedBudget -= cost; byteBudget -= bytes;
       }
-      installRules.push(rule); translatedBudget -= cost; byteBudget -= bytes;
     }
     // The count needs Safari 16.4's action count and modern rule conditions.
     // A failed load keeps whatever counting rules are already installed.
@@ -3273,8 +3375,8 @@
     if (actual.length !== expectedIDs.size || actual.some(rule => !expectedIDs.has(rule.id))) {
       throw new Error(`Safari installed ${actual.length} removeparam rules; expected ${expectedIDs.size}`);
     }
-    logSupportDiagnostic({ event: "dnr_install_verified", generated: rules.length, installed: actual.length,
-      omitted: rules.length - actual.length, regexRules: actual.filter(rule => rule.condition?.regexFilter).length,
+    logSupportDiagnostic({ event: "dnr_install_verified", generated: generatedCount, installed: actual.length,
+      omitted: generatedCount - actual.length, regexRules: actual.filter(rule => rule.condition?.regexFilter).length,
       runtimeLimit: reportedLimit, version });
     const persistedCountVersion = countVersion !== null ? countVersion : storedState && storedState.countVersion;
     await browser.storage.local.set({
@@ -3318,9 +3420,12 @@
     gpcSyncEpoch += 1;
     dnrVerifyEpoch += 1;
     dynamicScriptsSyncEpoch += 1;
+    noAutoplaySyncEpoch += 1;
     dynamicMutationEpoch += 1;
     lastSyncedGPCEnabled = null;
     lastGPCSync = 0;
+    lastNoAutoplaySync = 0;
+    lastSyncedNoAutoplayActive = null;
     lastDynamicScriptsSync = 0;
     lastSyncedDynamicScriptsSignature = null;
     zapperAllUrlsFallbackKey = null;
@@ -3331,6 +3436,7 @@
     warmProceduralHydrated = false;
     verifiedDNRInstall = null;
     scheduleInstallRemoveParamDNRRules(true);
+    syncNoAutoplayScripts();
     syncGlobalPrivacyControl();
     syncDynamicContentScripts(true);
   };

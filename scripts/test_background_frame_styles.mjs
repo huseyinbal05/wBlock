@@ -239,5 +239,24 @@ console.log("top-level URL changed while the lookup was in flight");
   check("a stale top-level document is reported stale, with no retry", response.state === "stale", JSON.stringify(response));
 }
 
+console.log("InitContentScript hasFrameStyles hints");
+{
+  const styledState = loadBackground();
+  const styledReply = await styledState.onMessage({ type: "InitContentScript", includeUserScripts: false }, topFrameSender);
+  check("styled frame returns hasFrameStyles: true", styledReply?.hasFrameStyles === true);
+
+  const emptyState = loadBackground({ config: configuration({ css: [], styles: [] }) });
+  const emptyReply = await emptyState.onMessage({ type: "InitContentScript", includeUserScripts: false }, topFrameSender);
+  check("CSS-less frame returns hasFrameStyles: false", emptyReply?.hasFrameStyles === false);
+
+  const errorState = loadBackground({ failWhen: failOn(FIRST_CHUNK_NEEDLE) });
+  const errorReply = await errorState.onMessage({ type: "InitContentScript", includeUserScripts: false }, topFrameSender);
+  check("failed style insertion omits hasFrameStyles so bfcache restore can retry", errorReply?.hasFrameStyles === undefined);
+
+  const disabledState = loadBackground({ config: configuration({ disabled: true }) });
+  const disabledReply = await disabledState.onMessage({ type: "InitContentScript", includeUserScripts: false }, topFrameSender);
+  check("disabled frame omits hasFrameStyles", disabledReply?.hasFrameStyles === undefined);
+}
+
 console.log(failures === 0 ? "All tests passed!" : `${failures} check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);

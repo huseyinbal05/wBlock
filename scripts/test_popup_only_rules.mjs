@@ -4,7 +4,7 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('../extension-src/background.js', import.meta.url), 'utf8');
 const start = source.indexOf('  const popupCandidates = new Map();');
-const end = source.indexOf('  const pendingConfigurationRequests', start);
+const end = source.indexOf('  const requestConfigurationCoalesced', start);
 const listeners = {};
 const tabs = new Map([[1, { id: 1, url: 'https://example.com/page#section' }]]);
 const removed = [];

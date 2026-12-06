@@ -38,6 +38,7 @@ const openPage = async ({ initReply, title = "page", marker = "", restoreReply =
   const messages = [];
   const pageshowListeners = [];
   const inserted = [];
+  let computedStyleCalls = 0;
   const windowScenario = {
     location: { href: "https://example.com/", hostname: "example.com", pathname: "/", protocol: "https:" },
     frameElement: null,
@@ -75,7 +76,10 @@ const openPage = async ({ initReply, title = "page", marker = "", restoreReply =
     document: documentScenario,
     window: windowScenario,
     location: windowScenario.location,
-    getComputedStyle: () => ({ getPropertyValue: name => (name === "--wblock-frame-styles" ? marker : "") }),
+    getComputedStyle: () => {
+      computedStyleCalls += 1;
+      return { getPropertyValue: name => (name === "--wblock-frame-styles" ? marker : "") };
+    },
     Node: class Node {},
     Element: class Element {},
     HTMLElement: class HTMLElement {},
@@ -106,7 +110,8 @@ const openPage = async ({ initReply, title = "page", marker = "", restoreReply =
     close,
     pageshow: (persisted) => { for (const listener of pageshowListeners) listener({ persisted }); },
     restores: () => messages.filter(message => message && message.action === "wblock:restoreFrameStyles"),
-    initializations: () => messages.filter(message => message && message.type === "InitContentScript").length
+    initializations: () => messages.filter(message => message && message.type === "InitContentScript").length,
+    computedStyleCalls: () => computedStyleCalls
   };
 };
 
@@ -191,6 +196,13 @@ await scenario("error retries stop after the bounded attempts", { initReply: bac
   page.pageshow(true);
   await sleep(4700);
   check("an error is retried three times, then given up", page.restores().length === 4);
+});
+
+await scenario("CSS-less frame (hasFrameStyles: false) skips getComputedStyle and restore", { initReply: { ...backgroundReply, hasFrameStyles: false } }, async page => {
+  page.pageshow(true);
+  await sleep(20);
+  check("hasFrameStyles: false skips getComputedStyle on pageshow", page.computedStyleCalls() === 0);
+  check("hasFrameStyles: false skips wblock:restoreFrameStyles on pageshow", page.restores().length === 0);
 });
 
 console.log(failures === 0 ? "All tests passed!" : `${failures} check(s) failed`);

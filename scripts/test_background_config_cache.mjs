@@ -117,7 +117,11 @@ const loadBackground = ({
         state.tabMessages.push({ tabId, message });
         return tabMessageHandler(tabId, message);
       },
-      onUpdated: { addListener: fn => { state.onTabUpdated = fn; } },
+      onUpdated: (() => {
+        const listeners = [];
+        state.onTabUpdated = (...args) => { for (const fn of listeners) fn(...args); };
+        return { addListener: fn => { listeners.push(fn); } };
+      })(),
       onActivated: listenerStub,
       onCreated: listenerStub,
       onRemoved: listenerStub
@@ -1579,6 +1583,95 @@ for (const rejectAtInstall of [false, true]) {
   await state.onMessage({ type: "InitContentScript" }, page);
   const after = state.nativeMessages.filter(m => m && m.type === "InitContentScript").length;
   check("setSiteCosmeticFilteringState invalidates cached cosmetic config", after === before + 1);
+}
+
+// Pre-warmer only warms loading non-challenge URLs, strips #fragment, and hits InitContentScript cache;
+// cleanUrl propagates through cache while preserving the caller's #fragment.
+for (const source of [canonicalSource, bundleSource]) {
+  const state = loadBackground({
+    source,
+    nativeHandler: message => {
+      const url = message?.payload?.url || "";
+      if (url === WARMUP_URL) return { payload: makeConfig([], 50) };
+      if (url.startsWith("https://prewarm.example/")) {
+        return { payload: { ...makeConfig(["#warmed"], 50), cleanUrl: "https://prewarm.example/page?keep=1" } };
+      }
+      return { payload: makeConfig([], 50) };
+    }
+  });
+  await sleep(20);
+  const countInitNative = host => state.nativeMessages.filter(m => m?.payload?.url?.includes(host)).length;
+
+  // SPA URL change without status=loading must not pre-warm.
+  state.onTabUpdated(7, { url: "https://prewarm.example/spa?utm_source=1#tab" }, { id: 7, status: "complete", url: "https://prewarm.example/spa?utm_source=1#tab" });
+  await sleep(20);
+  check("pre-warmer skips SPA URL updates when status is not loading", countInitNative("prewarm.example/spa") === 0);
+
+  // Cloudflare challenge URL must not pre-warm even when loading.
+  state.onTabUpdated(7, { status: "loading", url: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform" }, { id: 7, status: "loading" });
+  state.onTabUpdated(7, { status: "loading", url: "https://prewarm.example/cdn-cgi/challenge" }, { id: 7, status: "loading" });
+  await sleep(20);
+  check("pre-warmer skips Cloudflare challenge URLs", countInitNative("challenges.cloudflare.com") === 0 && countInitNative("cdn-cgi/challenge") === 0);
+
+  // Real loading navigation strips #fragment and warms cache for InitContentScript.
+  state.onTabUpdated(7, { url: "https://prewarm.example/page?utm_source=x&keep=1#frag1" }, { id: 7, status: "loading" });
+  await sleep(20);
+  check("pre-warmer warms fragment-stripped URL on loading navigation", countInitNative("prewarm.example/page") === 1
+    && !state.nativeMessages.some(m => m?.payload?.url?.includes("#frag1")));
+
+  const beforeInit = countInitNative("prewarm.example/page");
+  const initReply = await state.onMessage({ type: "InitContentScript" }, topFrameSender("https://prewarm.example/page?utm_source=x&keep=1#frag2"));
+  check("InitContentScript with different #fragment hits pre-warmed cache with 0 native hops", countInitNative("prewarm.example/page") === beforeInit);
+  check("cached cleanUrl preserves caller #fragment", initReply?.cleanUrl === "https://prewarm.example/page?keep=1#frag2");
+}
+
+// Concurrent authoritative lookups (e.g. overlapping bfcache restores) coalesce into one native call.
+{
+  let lookups = 0;
+  const state = loadBackground({
+    nativeHandler: async message => {
+      const url = message?.payload?.url || "";
+      if (url === "https://coalesce-auth.example/") {
+        lookups += 1;
+        await sleep(25);
+        return { payload: makeConfig(["#bfcache-ad"], 60) };
+      }
+      return { payload: makeConfig([], 60) };
+    }
+  });
+  await sleep(20);
+  await Promise.all([
+    state.onMessage({ action: "wblock:restoreFrameStyles" }, topFrameSender("https://coalesce-auth.example/")),
+    state.onMessage({ action: "wblock:restoreFrameStyles" }, topFrameSender("https://coalesce-auth.example/"))
+  ]);
+  check("concurrent authoritative lookups coalesce into one native request", lookups === 1);
+}
+
+// wblock:injectFallback runs scriptlets + procedural in one IPC and narrows failedProcedural per world.
+{
+  const isolatedRule = '{"selector":[{"type":"css-selector","arg":"div"},{"type":"has-text","arg":"Ad"}]}';
+  const mainRule = '{"selector":[{"type":"css-selector","arg":"img"},{"type":"matches-property","arg":"ad=true"}]}';
+  const scriptlets = [["set-constant", "probe", "1"]];
+  const state = loadBackground({
+    nativeHandler: () => ({ payload: makeConfig([], 70) }),
+    executeScript: async injection => {
+      if (injection.world === "MAIN" && Array.isArray(injection.args?.[0]) && injection.args[0][0] === mainRule) {
+        return [{ result: false }];
+      }
+      if (injection.world === "MAIN" && injection.files?.includes("procedural.js")) {
+        return [];
+      }
+      return [{ result: true }];
+    }
+  });
+  const reply = await state.onMessage(
+    { action: "wblock:injectFallback", scriptlets, procedural: [isolatedRule, mainRule] },
+    topFrameSender("https://fallback.example/")
+  );
+  check("wblock:injectFallback returns only the failed procedural world subset",
+    reply?.injected === false
+      && Array.isArray(reply?.failedScriptlets) && reply.failedScriptlets.length === 0
+      && JSON.stringify(reply?.failedProcedural) === JSON.stringify([mainRule]));
 }
 
 if (failures > 0) {

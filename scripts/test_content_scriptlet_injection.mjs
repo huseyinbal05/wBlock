@@ -613,7 +613,7 @@ try {
   console.error(error);
 }
 
-// Retry only the scriptlets that the background could not execute.
+// Retry only the scriptlets and procedural worlds that the background could not execute.
 {
   const calls = [["set-constant", "probe", "1"], ["prevent-fetch", "adsbygoogle"]];
   const requests = [];
@@ -625,9 +625,11 @@ try {
       onMessage: { addListener() {} },
       sendMessage: async message => {
         if (message.type === "InitContentScript") return { disabled: false, paused: false, payload: { scriptlets: calls } };
-        if (message.action === "wblock:injectScriptlets") {
+        if (message.action === "wblock:injectFallback") {
           requests.push(message.scriptlets);
-          return requests.length === 1 ? { injected: false, failedScriptlets: [calls[1]] } : { injected: true };
+          return requests.length === 1
+            ? { injected: false, failedScriptlets: [calls[1]], failedProcedural: [] }
+            : { injected: true };
         }
         return {};
       }
@@ -664,9 +666,11 @@ try {
             payload: { styles: ["#newsletterModal { display: none !important; }"], procedural: rules },
           };
         }
-        if (message.action === "wblock:injectProcedural") {
+        if (message.action === "wblock:injectFallback") {
           proceduralRequests.push(message.procedural);
-          return proceduralRequests.length === 1 ? { injected: false } : { injected: true };
+          return proceduralRequests.length === 1
+            ? { injected: false, failedScriptlets: [], failedProcedural: rules }
+            : { injected: true };
         }
         return {};
       }
@@ -674,7 +678,111 @@ try {
     await sleep(100);
   });
   check("Turnstile/precursor pages still apply fallback styles", appendedStyles.some(css => css.includes("#newsletterModal")));
-  check("preloaded frame without procedural.js retries wblock:injectProcedural until acknowledged", proceduralRequests.length === 2);
+  check("preloaded frame without procedural.js retries wblock:injectFallback until acknowledged", proceduralRequests.length === 2);
+}
+
+// Combined fallback batches scriptlets and procedural rules into one IPC and narrows to failed worlds.
+{
+  const calls = [["set-constant", "probe", "1"]];
+  const isolatedRule = '{"selector":[{"type":"css-selector","arg":"div"},{"type":"has-text","arg":"Ad"}]}';
+  const mainRule = '{"selector":[{"type":"css-selector","arg":"img"},{"type":"matches-property","arg":"ad=true"}]}';
+  const fallbackMessages = [];
+  const location = { href: "https://example.com/", hostname: "example.com", protocol: "https:" };
+  const win = { ...windowStub, location };
+  win.top = win;
+  await withGlobals({ ...frameGlobals(documentStub), location }, async () => {
+    new Function("browser", "window", "self", source)({ runtime: {
+      onMessage: { addListener() {} },
+      sendMessage: async message => {
+        if (message.type === "InitContentScript") {
+          return { disabled: false, paused: false, payload: { scriptlets: calls, procedural: [isolatedRule, mainRule] } };
+        }
+        if (message.action === "wblock:injectFallback") {
+          fallbackMessages.push(message);
+          return fallbackMessages.length === 1
+            ? { injected: false, failedScriptlets: [], failedProcedural: [mainRule] }
+            : { injected: true };
+        }
+        return {};
+      }
+    } }, win, win);
+    await sleep(100);
+  });
+  check("combined fallback sends scriptlets and procedural in a single IPC",
+    fallbackMessages.length === 2
+      && JSON.stringify(fallbackMessages[0].scriptlets) === JSON.stringify(calls)
+      && fallbackMessages[0].procedural?.length === 2);
+  check("combined fallback retry carries only the failed procedural subset and omits cleared scriptlets",
+    fallbackMessages[1].scriptlets === undefined
+      && JSON.stringify(fallbackMessages[1].procedural) === JSON.stringify([mainRule]));
+}
+
+// Piggybacked cleanUrl on InitContentScript skips the extra wblock:getCleanURL IPC.
+{
+  const runPiggybackScenario = async ({ href, initCleanUrl, navigateWhileInit = false, challengeDuringInit = false }) => {
+    const replaceStateCalls = [];
+    const getCleanUrlCalls = [];
+    const url = new URL(href);
+    const locationScenario = { href, hostname: url.hostname, pathname: url.pathname, search: url.search, protocol: url.protocol };
+    const doc = { ...documentStub, querySelector: () => null };
+    const win = {
+      ...windowStub,
+      location: locationScenario,
+      history: { state: { k: 1 }, replaceState: (_s, _t, next) => replaceStateCalls.push(next) }
+    };
+    win.top = win;
+    await withGlobals({ ...frameGlobals(doc), location: locationScenario, history: win.history }, async () => {
+      new Function("browser", "window", "self", source)({ runtime: {
+        onMessage: { addListener() {} },
+        sendMessage: async message => {
+          if (message.type === "InitContentScript") {
+            if (navigateWhileInit) locationScenario.href = "https://example.com/navigated?utm_source=x";
+            if (challengeDuringInit) doc.querySelector = () => ({});
+            return { type: "InitContentScript", disabled: false, paused: false, cleanUrl: initCleanUrl };
+          }
+          if (message.action === "wblock:getCleanURL") {
+            getCleanUrlCalls.push(message);
+            return { ok: true, cleanUrl: href };
+          }
+          return {};
+        }
+      } }, win, win);
+      await sleep(30);
+    });
+    return { replaceStateCalls, getCleanUrlCalls };
+  };
+
+  const cleaned = await runPiggybackScenario({
+    href: "https://example.com/page?utm_source=mail&id=1",
+    initCleanUrl: "https://example.com/page?id=1"
+  });
+  check("piggybacked cleanUrl applies history.replaceState without wblock:getCleanURL IPC",
+    cleaned.replaceStateCalls.length === 1
+      && cleaned.replaceStateCalls[0] === "https://example.com/page?id=1"
+      && cleaned.getCleanUrlCalls.length === 0);
+
+  const unchanged = await runPiggybackScenario({
+    href: "https://example.com/page?id=1",
+    initCleanUrl: "https://example.com/page?id=1"
+  });
+  check("piggybacked unchanged cleanUrl skips replaceState and wblock:getCleanURL",
+    unchanged.replaceStateCalls.length === 0 && unchanged.getCleanUrlCalls.length === 0);
+
+  const navigated = await runPiggybackScenario({
+    href: "https://example.com/old?utm_source=x",
+    initCleanUrl: "https://example.com/old",
+    navigateWhileInit: true
+  });
+  check("piggybacked cleanUrl ignores response if URL navigated while InitContentScript was in flight",
+    navigated.replaceStateCalls.length === 0 && navigated.getCleanUrlCalls.length === 0);
+
+  const challenge = await runPiggybackScenario({
+    href: "https://example.com/page?utm_source=x",
+    initCleanUrl: "https://example.com/page",
+    challengeDuringInit: true
+  });
+  check("piggybacked cleanUrl refuses rewrite when Cloudflare challenge markup appears",
+    challenge.replaceStateCalls.length === 0 && challenge.getCleanUrlCalls.length === 0);
 }
 
 // Real Cloudflare interstitial challenge containers still skip fallback payload application.

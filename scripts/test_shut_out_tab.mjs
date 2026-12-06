@@ -46,7 +46,20 @@ const load = (file, { probe = null, allowed = true, refused = true } = {}) => {
     for (const listener of browser.tabs.onUpdated.listeners) listener(tab.id, { status: 'complete' }, tab);
     await settle();
   };
-  return { created, removed, complete };
+  const updated = async (tab, changeInfo) => {
+    for (const listener of browser.tabs.onUpdated.listeners) listener(tab.id, changeInfo, tab);
+    await settle();
+  };
+  const remove = async tabId => {
+    for (const listener of browser.tabs.onRemoved.listeners) listener(tabId);
+    await settle();
+  };
+  const initFrame = async tab => {
+    const fn = browser.runtime.onMessage.listeners[0];
+    await new Promise(resolve => fn({ type: 'InitContentScript' }, { url: tab.url, frameId: 0, tab }, resolve));
+    await settle();
+  };
+  return { created, removed, complete, updated, remove, initFrame };
 };
 
 const tab = { id: 7, index: 2, active: true, windowId: 1, url: 'https://example.com/page' };
@@ -88,6 +101,28 @@ for (const file of ['extension-src/background.js', 'wBlock Scripts (iOS)/Resourc
     await settle();
     await page.complete({ ...tab, incognito: true, windowId: 9 });
     assert.deepEqual(page.created, [{ url: tab.url, index: 3, active: true, windowId: 9 }], `${file}: a shut-out private tab reopens in its own private window`);
+  }
+  {
+    // Reusing a closed replacement tab ID does not permanently blacklist its origin.
+    const page = load(file);
+    await settle();
+    await page.complete(tab);
+    assert.equal(page.created.length, 1);
+    await page.remove(101);
+    await page.complete({ ...tab, id: 101 });
+    assert.equal(page.created.length, 2, `${file}: tabs.onRemoved clears replacementTabs so reused tab IDs are not misclassified`);
+  }
+  {
+    // SPA URL changes must not wipe contentScriptSeenByTab; status=loading does.
+    const page = load(file);
+    await settle();
+    await page.initFrame(tab);
+    await page.updated({ ...tab, url: 'https://example.com/spa' }, { url: 'https://example.com/spa' });
+    await page.complete({ ...tab, url: 'https://example.com/spa' });
+    assert.equal(page.created.length, 0, `${file}: SPA url update preserves contentScriptSeenByTab`);
+    await page.updated({ ...tab, url: 'https://example.com/next' }, { status: 'loading' });
+    await page.complete({ ...tab, url: 'https://example.com/next' });
+    assert.equal(page.created.length, 1, `${file}: status=loading clears contentScriptSeenByTab`);
   }
 }
 

@@ -20,6 +20,7 @@ for (const file of ['extension-src/background.js', 'wBlock Scripts (iOS)/Resourc
     { id: 3, active: false, url: 'https://background.example/' }
   ];
   let actionLookups = 0;
+  let actionApiCalls = 0;
   const disabledHosts = new Set();
   let paused = false;
   let nativeDelayMs = 0;
@@ -54,13 +55,13 @@ for (const file of ['extension-src/background.js', 'wBlock Scripts (iOS)/Resourc
       onUpdated: event(), onActivated: event(), onCreated: event(), onRemoved: event()
     },
     action: {
-      enable: async id => { state(id).enabled = true; },
-      disable: async id => { state(id).enabled = false; },
-      setIcon: async ({ tabId, path }) => { state(tabId).icon = path; },
-      setPopup: async ({ tabId, popup }) => { state(tabId).popup = popup; },
-      setTitle: async ({ tabId, title }) => { state(tabId).title = title; },
-      setBadgeText: async ({ tabId, text }) => { state(tabId).badge = text; },
-      setBadgeBackgroundColor: async () => {}
+      enable: async id => { actionApiCalls++; state(id).enabled = true; },
+      disable: async id => { actionApiCalls++; state(id).enabled = false; },
+      setIcon: async ({ tabId, path }) => { actionApiCalls++; state(tabId).icon = path; },
+      setPopup: async ({ tabId, popup }) => { actionApiCalls++; state(tabId).popup = popup; },
+      setTitle: async ({ tabId, title }) => { actionApiCalls++; state(tabId).title = title; },
+      setBadgeText: async ({ tabId, text }) => { actionApiCalls++; state(tabId).badge = text; },
+      setBadgeBackgroundColor: async () => { actionApiCalls++; }
     },
     i18n: { getMessage: () => '' }
   };
@@ -114,6 +115,39 @@ for (const file of ['extension-src/background.js', 'wBlock Scripts (iOS)/Resourc
   tabs[0].url = 'https://example.com/';
   for (const listener of browser.tabs.onActivated.listeners) await listener({ tabId: 1 });
   check(1, false);
+  // Non-navigation property updates (title, audible, favIconUrl, mutedInfo, pinned) and status=loading without url must not trigger action sync.
+  const lookupsBeforeNoise = actionLookups;
+  const apiCallsBeforeNoise = actionApiCalls;
+  for (const changeInfo of [
+    { title: 'Updated Title' },
+    { audible: true },
+    { favIconUrl: 'https://example.com/favicon.ico' },
+    { mutedInfo: { muted: true } },
+    { pinned: true },
+    { status: 'loading' }
+  ]) {
+    for (const listener of browser.tabs.onUpdated.listeners) listener(1, changeInfo, tabs[0]);
+  }
+  await settle();
+  assert.equal(actionLookups, lookupsBeforeNoise, 'non-navigation onUpdated events must not query native state');
+  assert.equal(actionApiCalls, apiCallsBeforeNoise, 'non-navigation onUpdated events must not call browser.action.*');
+  // Menu commands survive SPA URL changes, and are cleared on status=loading.
+  const onRuntimeMessage = runtimeMessageListener(browser.runtime.onMessage.listeners[0]);
+  await onRuntimeMessage(
+    { action: 'wblock:menu:updateFrameCommands', commands: [{ bridgeId: 'b1', commandId: 'c1', caption: 'Run' }] },
+    { tab: tabs[0], frameId: 0 }
+  );
+  tabs[0].url = 'https://example.com/spa#section';
+  const apiCallsBeforeSpa = actionApiCalls;
+  for (const listener of browser.tabs.onUpdated.listeners) listener(1, { url: tabs[0].url }, tabs[0]);
+  await settle();
+  assert.equal(actionApiCalls, apiCallsBeforeSpa, 'SPA URL change with unchanged uiKey skips browser.action.* calls');
+  const spaCommands = await onRuntimeMessage({ action: 'wblock:menu:getCommands', tabId: 1 }, {});
+  assert.equal(spaCommands.commands.length, 1, 'SPA URL change preserves menuCommandsByTab');
+  for (const listener of browser.tabs.onUpdated.listeners) listener(1, { status: 'loading' }, tabs[0]);
+  await settle();
+  const loadingCommands = await onRuntimeMessage({ action: 'wblock:menu:getCommands', tabId: 1 }, {});
+  assert.equal(loadingCommands.commands.length, 0, 'status=loading clears menuCommandsByTab');
   // A slow lookup for the page being left must not overwrite the start page.
   nativeDelayMs = 20;
   tabs[0].url = 'https://example.com/next';

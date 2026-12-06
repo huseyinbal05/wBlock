@@ -124,25 +124,26 @@
    *
    * @param configuration Payload from the native handler.
    */
-  const SCRIPTLET_RETRY_DELAYS_MS = [0, 50, 150, 400, 1000, 2500];
-  const requestScriptletInjection = async scriptlets => {
-    for (const delay of SCRIPTLET_RETRY_DELAYS_MS) {
+  const FALLBACK_RETRY_DELAYS_MS = [0, 50, 150, 400, 1000, 2500];
+  const requestFallbackInjection = async (scriptlets, procedural) => {
+    let pendingScriptlets = Array.isArray(scriptlets) ? scriptlets : [];
+    let pendingProcedural = Array.isArray(procedural) ? procedural : [];
+    for (const delay of FALLBACK_RETRY_DELAYS_MS) {
+      if (pendingScriptlets.length === 0 && pendingProcedural.length === 0) return;
       if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-      const response = await browser.runtime.sendMessage({ action: 'wblock:injectScriptlets', scriptlets }).catch(() => null);
+      const message = { action: 'wblock:injectFallback' };
+      if (pendingScriptlets.length > 0) message.scriptlets = pendingScriptlets;
+      if (pendingProcedural.length > 0) message.procedural = pendingProcedural;
+      const response = await browser.runtime.sendMessage(message).catch(() => null);
       if (response?.injected) return;
-      if (Array.isArray(response?.failedScriptlets)) scriptlets = response.failedScriptlets;
-    }
-  };
-  const requestProceduralInjection = async procedural => {
-    for (const delay of SCRIPTLET_RETRY_DELAYS_MS) {
-      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-      const response = await browser.runtime.sendMessage({ action: 'wblock:injectProcedural', procedural }).catch(() => null);
-      if (response?.injected) return;
+      if (Array.isArray(response?.failedScriptlets)) pendingScriptlets = response.failedScriptlets;
+      if (Array.isArray(response?.failedProcedural)) pendingProcedural = response.failedProcedural;
     }
   };
   // Set once this frame's styles live in the page itself. Those survive a bfcache
   // restore, so they must not be restored again.
   let pageStyleApplied = false;
+  let frameStylesExpected;
   const applyConfiguration = configuration => {
     try {
       const selectors = configuration.css || [];
@@ -155,6 +156,7 @@
         protectStyleElementContent(style);
         pageStyleApplied = true;
       }
+      let pendingProcedural = [];
       const procedural = configuration.procedural || [];
       if (procedural.length > 0) {
         const isolated = procedural.filter(rule => !/"type"\s*:\s*"matches-(?:prop|property)"/.test(rule));
@@ -163,17 +165,14 @@
         if (hasLocal && isolated.length > 0) {
           window.wbeProcedural.apply(isolated);
         }
-        const pendingProcedural = hasLocal ? main : procedural;
-        if (pendingProcedural.length > 0 && location.protocol.startsWith('http')) {
-          void requestProceduralInjection(pendingProcedural);
-        }
+        pendingProcedural = hasLocal ? main : procedural;
       }
       const scriptlets = configuration.scriptlets || [];
       // Only the background can run scriptlets past the page's CSP. A page
       // that loaded before joining its tab is asked back once it has joined;
       // blank frames cannot be targeted at all (WebKit bug 296702).
-      if (scriptlets.length > 0 && location.protocol.startsWith('http')) {
-        void requestScriptletInjection(scriptlets);
+      if ((scriptlets.length > 0 || pendingProcedural.length > 0) && location.protocol.startsWith('http')) {
+        void requestFallbackInjection(scriptlets, pendingProcedural);
       }
     } catch (error) {
       console.error(`[wBlock] Failed to apply configuration in content script: ${(error && error.stack) || error}`);
@@ -188,20 +187,63 @@
    * 2. When the background page responds, cancels any delayed events and flushes
    *    captured events.
    */
-  let initializationStatePromise;
   const INIT_RETRY_DELAYS_MS = [250, 1000, 3000];
   const stateFromInitResponse = response => {
     if (response && response.state === "error") {
-      return Promise.resolve(true);
+      return true;
     }
     // Every InitContentScript response carries native state; treat a
     // response without it as unknown and leave the page alone.
-    return Promise.resolve(!(response && typeof response.disabled === "boolean"
+    return !(response && typeof response.disabled === "boolean"
       && typeof response.paused === "boolean")
-      || response.disabled || response.paused);
+      || response.disabled || response.paused;
+  };
+  // Best-effort top-frame URL cleanup fallback for Safari builds where
+  // declarativeNetRequest redirect/queryTransform does not run for main_frame
+  // requests. The background page uses the same generated $removeparam rules as
+  // the DNR installer, then this content script strips tracking parameters in-place
+  // via history.replaceState as early as Safari allows content scripts to run
+  // without triggering a document reload or navigation loop.
+  //
+  // Skipped on whitelisted sites: URL modification is detectable by anti-adblock
+  // walls even when content blockers are off (issue #445).
+  const cleanPageURL = async (initResponse, initialURL) => {
+    try {
+      // Never rewrite Cloudflare challenge pages: stripping the challenge token
+      // or redirecting mid-verification makes the interstitial reload in a loop
+      // (issue #476).
+      if (window.top !== window) return;
+      if (isCloudflareChallenge()) return;
+      if (!window.location.search) return;
+      if (!/^https?:/i.test(window.location.href)) return;
+      let targetURL;
+      let cleanUrl = "";
+      if (initResponse && initResponse.cleanUrl !== undefined) {
+        if (window.location.href !== initialURL) return;
+        targetURL = initialURL;
+        cleanUrl = typeof initResponse.cleanUrl === "string" ? initResponse.cleanUrl : "";
+      } else {
+        targetURL = window.location.href;
+        const response = await browser.runtime.sendMessage({
+          action: "wblock:getCleanURL",
+          url: targetURL
+        });
+        cleanUrl = response && typeof response.cleanUrl === "string" ? response.cleanUrl : "";
+      }
+      if (cleanUrl && cleanUrl !== targetURL && window.location.href === targetURL) {
+        if (isCloudflareChallenge(true)) return;
+        console.info("[wBlock] Removing tracking parameters:", window.location.href, "→", cleanUrl);
+        if (typeof history !== "undefined" && typeof history.replaceState === "function") {
+          history.replaceState(history.state, "", cleanUrl);
+        }
+      }
+    } catch (error) {
+      console.warn("[wBlock] URL cleanup fallback failed:", error);
+    }
   };
   const main = async () => {
     if (isCloudflareChallenge()) return;
+    let requestURL = window.location.href;
     const message = {
       type: MessageType.InitContentScript,
       // Keep top-frame cached scriptlets independent of userscript hydration.
@@ -211,6 +253,7 @@
     // disabled site; retry it so the document still gets its rules.
     const requestInitialization = async () => {
       for (let attempt = 0; ; attempt += 1) {
+        requestURL = window.location.href;
         const response = await browser.runtime.sendMessage(message).catch(error => ({
           type: MessageType.InitContentScript,
           state: "error",
@@ -231,14 +274,17 @@
       globalThis.__wblockFrameInitialization = configPromise;
       globalThis.__wblockZapperInitialization = configPromise.then(response => response?.zapper);
     }
-    initializationStatePromise = configPromise.then(stateFromInitResponse);
     const response = await configPromise;
-    if (await initializationStatePromise) {
+    if (stateFromInitResponse(response)) {
       if (window.top === window && response && (response.disabled === true || response.paused === true)) {
         try { localStorage.removeItem('__wblock_scriptlets_v1'); } catch (_) {}
       }
       return;
     }
+    if (typeof response?.hasFrameStyles === 'boolean') {
+      frameStylesExpected = response.hasFrameStyles;
+    }
+    void cleanPageURL(response, requestURL);
     // If the background page returned payload with configuration, it means
     // that it cannot apply it on its own and commands the content script
     // to do that.
@@ -258,7 +304,7 @@
     if (!frameStylesRestore) {
       frameStylesRestore = (async () => {
         for (let attempt = 0; ; attempt += 1) {
-          if (pageStyleApplied || frameStylesApplied() || isCloudflareChallenge(true)) return;
+          if (pageStyleApplied || frameStylesExpected === false || frameStylesApplied() || isCloudflareChallenge(true)) return;
           const response = await browser.runtime.sendMessage({ action: 'wblock:restoreFrameStyles' })
             .catch(error => ({ state: 'error', error: String(error && error.message ? error.message : error) }));
           if (!(response && response.state === 'error') || attempt >= INIT_RETRY_DELAYS_MS.length) return;
@@ -297,47 +343,10 @@
     }, { capture: true, passive: true });
   }
   window.addEventListener('pageshow', event => {
-    if (event.persisted) void restoreFrameStyles();
+    if (event.persisted && frameStylesExpected !== false) void restoreFrameStyles();
   });
   // Execute the main function and catch any runtime errors.
   main().catch(error => {
     console.error(`[wBlock] Error in content script: ${(error && error.stack) || error}`);
   });
-  // Best-effort top-frame URL cleanup fallback for Safari builds where
-  // declarativeNetRequest redirect/queryTransform does not run for main_frame
-  // requests. The background page uses the same generated $removeparam rules as
-  // the DNR installer, then this content script strips tracking parameters in-place
-  // via history.replaceState as early as Safari allows content scripts to run
-  // without triggering a document reload or navigation loop.
-  //
-  // Skipped on whitelisted sites: URL modification is detectable by anti-adblock
-  // walls even when content blockers are off (issue #445).
-  (async () => {
-    try {
-      // Never rewrite Cloudflare challenge pages: stripping the challenge token
-      // or redirecting mid-verification makes the interstitial reload in a loop
-      // (issue #476).
-      if (window.top !== window) return;
-      if (await (initializationStatePromise || Promise.resolve(false))) return;
-      if (isCloudflareChallenge()) return;
-      if (!window.location.search) return;
-      if (!/^https?:/i.test(window.location.href)) return;
-      if (typeof browser === "undefined" || !browser.runtime || !browser.runtime.sendMessage) return;
-      const originalURL = window.location.href;
-      const response = await browser.runtime.sendMessage({
-        action: "wblock:getCleanURL",
-        url: originalURL
-      });
-      const cleanUrl = response && typeof response.cleanUrl === "string" ? response.cleanUrl : "";
-      if (cleanUrl && cleanUrl !== originalURL && window.location.href === originalURL) {
-        if (isCloudflareChallenge(true)) return;
-        console.info("[wBlock] Removing tracking parameters:", window.location.href, "→", cleanUrl);
-        if (typeof history !== "undefined" && typeof history.replaceState === "function") {
-          history.replaceState(history.state, "", cleanUrl);
-        }
-      }
-    } catch (error) {
-      console.warn("[wBlock] URL cleanup fallback failed:", error);
-    }
-  })();
 })(typeof browser === "undefined" ? undefined : browser);

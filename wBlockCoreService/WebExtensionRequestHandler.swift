@@ -388,8 +388,19 @@ public enum WebExtensionRequestHandler {
                         // Cosmetic rules follow the frame URL, as in uBO; the
                         // top URL only selects `name>>` scriptlets.
                         let topURL = (payload["topUrl"] as? String).flatMap(URL.init(string:))
+                        let isTopFrame = message?["isTopFrame"] as? Bool == true
+                        let shouldCleanURL = isTopFrame && urlString.utf8.contains(UInt8(ascii: "?"))
                         let lookupTask = Task.detached(priority: .userInitiated) {
-                            lookupEnginePayload(url: url, topURL: topURL)
+                            var result = lookupEnginePayload(url: url, topURL: topURL)
+                            if shouldCleanURL, var enginePayload = result.payload {
+                                if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: GroupIdentifier.shared.value) {
+                                    enginePayload["cleanUrl"] = RemoveParamDNRRuleGenerator.cleanSavedPageURL(urlString, containerURL: container)
+                                } else {
+                                    enginePayload["cleanUrl"] = urlString
+                                }
+                                result.payload = enginePayload
+                            }
+                            return result
                         }
                         // Advanced rules are a filtering component, so a filter-only
                         // exception must silence them too (issue #652). Like the
