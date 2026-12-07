@@ -112,6 +112,160 @@ describe('has-text', () => {
     api.apply([filt([op('css-selector', 'p'), op('has-text', '/(/')]), filt([op('css-selector', 'p')])]);
     assert.equal(isHidden(win, document.getElementById('a')), true);
   });
+
+  test('lazy whole-document pre-check skips unmatched large sets without false negatives', () => {
+    const rows = Array.from({ length: 36 }, (_, i) => `<div class="row" id="r${i}"><b>Row</b> <i>${i}</i></div>`).join('');
+    const { document, api, win } = setup(rows);
+    const desc = Object.getOwnPropertyDescriptor(win.Node.prototype, 'textContent');
+    let docTextReads = 0;
+    Object.defineProperty(document.documentElement, 'textContent', {
+      configurable: true,
+      get() {
+        docTextReads++;
+        return desc.get.call(this);
+      },
+    });
+    let rowTextReads = 0;
+    for (const el of document.querySelectorAll('.row')) {
+      Object.defineProperty(el, 'textContent', {
+        configurable: true,
+        get() {
+          rowTextReads++;
+          return desc.get.call(this);
+        },
+      });
+    }
+    let wildcardQueries = 0;
+    const realQsa = document.querySelectorAll.bind(document);
+    document.querySelectorAll = (sel) => {
+      if (sel === '*') wildcardQueries++;
+      return realQsa(sel);
+    };
+
+    api.apply([
+      filt([op('css-selector', '.row'), op('has-text', 'Sponsored')]),
+      filt([op('css-selector', '.row'), op('has-text', '/Promoted/i')]),
+      filt([op('css-selector', 'div.row'), op('has-text', 'OtherA')]),
+      filt([op('css-selector', 'div.row'), op('has-text', '/OtherB/i')]),
+      filt([op('has-text', 'MissingGlobal')]),
+    ], { observe: false });
+    assert.equal(docTextReads, 1);
+    assert.equal(rowTextReads, 0);
+    assert.equal(wildcardQueries, 0);
+    assert.equal(isMarked(document.getElementById('r0')), false);
+
+    // Fewer than 4 non-wildcard filters (realistic SPA case): do not read documentElement.textContent
+    const few = setup(Array.from({ length: 40 }, (_, i) => `<div class="few"><b>Row</b> <i>${i}</i></div>`).join(''));
+    const fewDesc = Object.getOwnPropertyDescriptor(few.win.Node.prototype, 'textContent');
+    let fewDocReads = 0;
+    Object.defineProperty(few.document.documentElement, 'textContent', {
+      configurable: true,
+      get() {
+        fewDocReads++;
+        return fewDesc.get.call(this);
+      },
+    });
+    few.api.apply([
+      filt([op('css-selector', '.few'), op('has-text', 'Sponsored')]),
+      filt([op('css-selector', '.few'), op('has-text', '/Promoted/i')]),
+    ], { observe: false });
+    assert.equal(fewDocReads, 0);
+
+    // Boundary regexes and :shadow() are never skipped even when light-DOM docText is populated
+    const edge = setup(`<p id="p1">Ad</p><p id="p2">s</p>${'<p>pad</p>'.repeat(15)}<div id="host"></div>`);
+    const shadow = edge.document.getElementById('host').attachShadow({ mode: 'open' });
+    shadow.innerHTML = '<span id="sh">ShadowAd</span>';
+    const edgeDesc = Object.getOwnPropertyDescriptor(edge.win.Node.prototype, 'textContent');
+    let edgeDocReads = 0;
+    Object.defineProperty(edge.document.documentElement, 'textContent', {
+      configurable: true,
+      get() {
+        edgeDocReads++;
+        return edgeDesc.get.call(this);
+      },
+    });
+    for (const pat of ['/\\bAd\\b/', '/^Ad$/', '/Ad(?!s)/']) {
+      edge.api.apply([
+        filt([op('has-text', 'TriggerDocText')]),
+        filt([op('css-selector', 'p'), op('has-text', pat)]),
+        filt([op('css-selector', '#host'), op('shadow', 'span'), op('has-text', 'ShadowAd')]),
+      ], { observe: false });
+      assert.equal(isMarked(edge.document.getElementById('p1')), true, pat);
+      assert.equal(isMarked(edge.document.getElementById('p2')), false, pat);
+      assert.equal(isMarked(shadow.getElementById('sh')), true, pat);
+    }
+    assert.equal(edgeDocReads, 3);
+  });
+
+  test('merges compatible same-selector has-text filters while isolating invalid, boundary, and backreference regexes', () => {
+    const safeRows = Array.from({ length: 36 }, (_, i) => `<div class="safe" id="sf${i}"><b>x</b><i>${i}</i></div>`).join('');
+    const { document, api, win } = setup(
+      '<div class="item" id="i1">Buy Now</div>'
+      + '<div class="item" id="i2"><span>PROMOTED</span></div>'
+      + '<div class="item" id="i3">foo foo</div>'
+      + '<div class="item" id="i4">Clean</div>'
+      + '<div class="merged" id="m1">Alpha</div>'
+      + '<div class="merged" id="m2">Other</div>'
+      + '<span id="w1">WildB</span>'
+      + safeRows,
+    );
+    const qsaCounts = new Map();
+    const realQsa = document.querySelectorAll.bind(document);
+    document.querySelectorAll = (sel) => {
+      qsaCounts.set(sel, (qsaCounts.get(sel) || 0) + 1);
+      return realQsa(sel);
+    };
+    let arrayFromCalls = 0;
+    const origFrom = win.Array.from;
+    win.Array.from = function (...args) {
+      arrayFromCalls++;
+      return origFrom.apply(this, args);
+    };
+    const desc = Object.getOwnPropertyDescriptor(win.Node.prototype, 'textContent');
+    let docTextReads = 0;
+    Object.defineProperty(document.documentElement, 'textContent', {
+      configurable: true,
+      get() {
+        docTextReads++;
+        return desc.get.call(this);
+      },
+    });
+
+    api.apply([
+      filt([op('css-selector', '.item'), op('has-text', 'Buy')]),
+      filt([op('css-selector', '.item'), op('has-text', 'Sponsored')]),
+      filt([op('css-selector', '.item'), op('has-text', '/promoted/i')]),
+      filt([op('css-selector', '.item'), op('has-text', '/(/i')]),
+      filt([op('css-selector', '.item'), op('has-text', '/(\\w+) \\1/')]),
+      filt([op('css-selector', '.merged'), op('has-text', 'Alpha')]),
+      filt([op('css-selector', '.merged'), op('has-text', 'Gamma')]),
+      filt([op('has-text', 'WildA')]),
+      filt([op('has-text', 'WildB')]),
+    ], { observe: false });
+
+    assert.equal(isMarked(document.getElementById('i1')), true);
+    assert.equal(isMarked(document.getElementById('i2')), true);
+    assert.equal(isMarked(document.getElementById('i3')), true);
+    assert.equal(isMarked(document.getElementById('i4')), false);
+    assert.equal(isMarked(document.getElementById('m1')), true);
+    assert.equal(isMarked(document.getElementById('m2')), false);
+    assert.equal(isMarked(document.getElementById('w1')), true);
+    // Two .merged filters merged into 1 single-use filter: 1 query, no Array.from cache
+    assert.equal(qsaCounts.get('.merged'), 1);
+    assert.equal(arrayFromCalls, 2); // .item and wildcard *; 0 for .merged
+
+    // Boundary regex on .safe must not disable docText pre-check for safe buckets
+    docTextReads = 0;
+    api.apply([
+      filt([op('css-selector', '.safe'), op('has-text', 'MissingA')]),
+      filt([op('css-selector', '.safe'), op('has-text', 'MissingB')]),
+      filt([op('css-selector', '.safe'), op('has-text', '/MissingC/i')]),
+      filt([op('css-selector', 'div.safe'), op('has-text', 'MissingD')]),
+      filt([op('css-selector', 'div.safe'), op('has-text', '/MissingE/i')]),
+      filt([op('css-selector', '.safe'), op('has-text', '/^MissingBoundary$/')]),
+    ], { observe: false });
+    assert.equal(docTextReads, 1);
+  });
 });
 
 describe('matches-attr', () => {
@@ -195,6 +349,22 @@ describe('matches-css', () => {
     };
     api.apply([filt([op('css-selector', 'div'), op('matches-css-after', 'content: x')])]);
     assert.deepEqual(seen, ['::after']);
+    assert.equal(isMarked(document.getElementById('a')), true);
+  });
+
+  test('caches getComputedStyle per element and pseudo within a pass', () => {
+    const { document, api, win } = setup('<div id="a" style="display: block; color: red"></div>');
+    const real = win.getComputedStyle.bind(win);
+    let calls = 0;
+    win.getComputedStyle = (el, pseudo) => {
+      if (el.id === 'a' && pseudo == null) calls++;
+      return real(el, pseudo);
+    };
+    api.apply([
+      filt([op('css-selector', 'div'), op('matches-css', 'display: block'), op('matches-css', 'color: rgb(255, 0, 0)')]),
+      filt([op('css-selector', 'div'), op('matches-css', 'display: block')]),
+    ], { observe: false });
+    assert.equal(calls, 1);
     assert.equal(isMarked(document.getElementById('a')), true);
   });
 });
@@ -511,6 +681,70 @@ describe('re-application on mutation', () => {
     await sleep(250);
     assert.equal(isHidden(win, ad), false);
   });
+
+  test('class and id mutations without tracked token changes do not allocate Sets or rerun passes', async () => {
+    const { document, api, win } = setup('<div id="a" class="ad-slot keep"></div><p id="p" class="item"></p>');
+    let setCalls = 0;
+    const OrigSet = win.Set;
+    win.Set = class extends OrigSet {
+      constructor(...args) {
+        super(...args);
+        setCalls++;
+      }
+    };
+    let qsaCount = 0;
+    const realQsa = document.querySelectorAll.bind(document);
+    document.querySelectorAll = (sel) => {
+      qsaCount++;
+      return realQsa(sel);
+    };
+
+    api.apply([filt([op('css-selector', 'div.ad')]), filt([op('css-selector', '#banner')])]);
+    const a = document.getElementById('a');
+    const p = document.getElementById('p');
+    const setsBefore = setCalls;
+    const qsaBefore = qsaCount;
+
+    // Non-matching class/id mutations: identical, extra whitespace, substring-similar, unrelated
+    a.setAttribute('class', 'ad-slot keep');
+    a.setAttribute('class', '  ad-slot   keep  ');
+    a.setAttribute('class', 'ad-slot keep ad-extra');
+    a.setAttribute('class', 'keep other');
+    p.setAttribute('id', 'p');
+    p.setAttribute('id', 'banner-wrap');
+    p.setAttribute('id', 'main');
+    await sleep(150);
+
+    assert.equal(setCalls, setsBefore);
+    assert.equal(qsaCount, qsaBefore);
+    assert.equal(isMarked(a), false);
+    assert.equal(isMarked(p), false);
+
+    // Adding tracked class and id triggers a pass; deduplicating class does not
+    a.setAttribute('class', 'ad ad');
+    p.id = 'banner';
+    await sleep(150);
+    assert.ok(qsaCount > qsaBefore);
+    assert.equal(isMarked(a), true);
+    assert.equal(isMarked(p), true);
+
+    const setsAfterAdd = setCalls;
+    const qsaAfterAdd = qsaCount;
+    a.setAttribute('class', 'ad');
+    await sleep(150);
+    assert.equal(setCalls, setsAfterAdd);
+    assert.equal(qsaCount, qsaAfterAdd);
+
+    // Removing tracked class and id triggers a pass and clears marks
+    a.classList.remove('ad');
+    p.id = 'other';
+    await sleep(150);
+    assert.ok(qsaCount > qsaAfterAdd);
+    assert.equal(isMarked(a), false);
+    assert.equal(isMarked(p), false);
+
+    api.apply([], { observe: false });
+  });
 });
 
 describe('chains and replacement', () => {
@@ -537,6 +771,167 @@ describe('chains and replacement', () => {
     api.apply([]);
     assert.equal(isMarked(document.getElementById('a')), false);
     assert.equal(isHidden(win, document.getElementById('a')), false);
+  });
+
+  test('caches querySelectorAll and textContent within a pass across filters', () => {
+    const { document, api, win } = setup(
+      '<div class="card" id="c1"><span>Sponsored</span> item</div>'
+      + '<div class="card" id="c2"><span>Regular</span> item</div>'
+      + '<div class="card" id="leaf">Leaf item</div>',
+    );
+    const qsaCounts = new Map();
+    const realQsa = document.querySelectorAll.bind(document);
+    document.querySelectorAll = (sel) => {
+      qsaCounts.set(sel, (qsaCounts.get(sel) || 0) + 1);
+      return realQsa(sel);
+    };
+
+    const cards = Array.from(realQsa('.card'));
+    const textReads = new Map();
+    const desc = Object.getOwnPropertyDescriptor(win.Node.prototype, 'textContent');
+    for (const el of cards) {
+      Object.defineProperty(el, 'textContent', {
+        configurable: true,
+        get() {
+          textReads.set(el.id, (textReads.get(el.id) || 0) + 1);
+          return desc.get.call(this);
+        },
+      });
+    }
+
+    api.apply([
+      filt([op('css-selector', '.card'), op('has-text', 'Sponsored')]),
+      filt([op('css-selector', '.card'), op('min-text-length', '50')]),
+      filt([op('css-selector', '.card'), op('has-text', 'NeverMatches')]),
+      filt([op('has-text', 'NothingHere')]),
+      filt([op('min-text-length', '99999')]),
+    ], { observe: false });
+
+    assert.equal(qsaCounts.get('.card'), 1);
+    assert.equal(qsaCounts.get('*'), 1);
+    assert.equal(textReads.get('c1'), 1);
+    assert.equal(textReads.get('c2'), 1);
+    assert.equal(textReads.get('leaf'), undefined);
+    assert.equal(isMarked(document.getElementById('c1')), true);
+    assert.equal(isMarked(document.getElementById('c2')), false);
+    assert.equal(isMarked(document.getElementById('leaf')), false);
+  });
+
+  test('single-use headCss avoids Array.from caching while fused predicates filter directly', () => {
+    const { document, api, win } = setup(
+      '<div class="solo" data-ok="1" id="s1">Ad</div>'
+      + '<div class="solo" data-ok="0" id="s2">Ad</div>'
+      + '<div class="shared" id="sh1">xx</div>'
+      + '<div class="shared" id="sh2">y</div>',
+    );
+    const qsaCounts = new Map();
+    const realQsa = document.querySelectorAll.bind(document);
+    document.querySelectorAll = (sel) => {
+      qsaCounts.set(sel, (qsaCounts.get(sel) || 0) + 1);
+      return realQsa(sel);
+    };
+    let arrayFromCalls = 0;
+    const origFrom = win.Array.from;
+    win.Array.from = function (...args) {
+      arrayFromCalls++;
+      return origFrom.apply(this, args);
+    };
+
+    api.apply([
+      filt([op('css-selector', '.solo'), op('has-text', 'Ad'), op('matches-attr', 'data-ok=1')]),
+      filt([op('css-selector', '.shared'), op('has-text', 'x')]),
+      filt([op('css-selector', '.shared'), op('min-text-length', '2')]),
+    ], { observe: false });
+
+    assert.equal(arrayFromCalls, 1);
+    assert.equal(qsaCounts.get('.shared'), 1);
+    assert.equal(isMarked(document.getElementById('s1')), true);
+    assert.equal(isMarked(document.getElementById('s2')), false);
+    assert.equal(isMarked(document.getElementById('sh1')), true);
+    assert.equal(isMarked(document.getElementById('sh2')), false);
+  });
+
+  test('two-phase pass evaluates reads before mutations, skips removed nodes, and batches style writes across passes', () => {
+    const { document, api, win } = setup(
+      '<div id="host"></div><div id="gone"></div><div id="gone2"></div><div id="a"></div><div id="b"></div>',
+    );
+    const host = document.getElementById('host');
+    const shadow = host.attachShadow({ mode: 'open' });
+    shadow.innerHTML = '<span id="sh" class="s1"></span><span id="sh2" class="s2"></span>';
+
+    const events = [];
+    const realGetComputedStyle = win.getComputedStyle.bind(win);
+    win.getComputedStyle = (el, pseudo) => {
+      events.push(`read:${el.id}`);
+      return realGetComputedStyle(el, pseudo);
+    };
+    const origRemove = win.Element.prototype.remove;
+    win.Element.prototype.remove = function () {
+      events.push(`remove:${this.id}`);
+      return origRemove.apply(this, arguments);
+    };
+    const origSetAttr = win.Element.prototype.setAttribute;
+    win.Element.prototype.setAttribute = function (name, value) {
+      events.push(`setAttr:${this.id}:${name}`);
+      return origSetAttr.apply(this, arguments);
+    };
+    const styleDesc = Object.getOwnPropertyDescriptor(win.Node.prototype, 'textContent');
+    const styleWrites = new Map();
+    const origCreateElement = document.createElement.bind(document);
+    document.createElement = (tag) => {
+      const el = origCreateElement(tag);
+      if (tag === 'style') {
+        Object.defineProperty(el, 'textContent', {
+          configurable: true,
+          get() {
+            return styleDesc.get.call(this);
+          },
+          set(v) {
+            styleWrites.set(this, (styleWrites.get(this) || 0) + 1);
+            events.push('styleWrite');
+            return styleDesc.set.call(this, v);
+          },
+        });
+      }
+      return el;
+    };
+
+    const baseFilters = [
+      filt([op('css-selector', '#gone')], act('remove')),
+      filt([op('css-selector', '#gone')]),
+      filt([op('css-selector', '#gone2')]),
+      filt([op('css-selector', '#gone2')], act('remove')),
+      filt([op('css-selector', '#a'), op('matches-css', 'display: block')], act('style', 'color: red !important')),
+      filt([op('css-selector', '#b'), op('matches-css', 'display: block')], act('style', 'background: blue !important')),
+      filt([op('css-selector', '#host'), op('shadow', '.s1')], act('style', 'color: red !important')),
+    ];
+    api.apply(baseFilters, { observe: false });
+
+    const lastReadIdx = events.findLastIndex((e) => e.startsWith('read:'));
+    const firstWriteIdx = events.findIndex((e) => e.startsWith('remove:') || e.startsWith('setAttr:') || e === 'styleWrite');
+    assert.ok(lastReadIdx >= 0 && firstWriteIdx > lastReadIdx, `expected all reads before writes: ${events.join(', ')}`);
+    assert.equal(document.getElementById('gone'), null);
+    assert.equal(document.getElementById('gone2'), null);
+    assert.equal(events.filter((e) => e.startsWith('setAttr:gone')).length, 0);
+
+    const headSheet = document.head.querySelector('style');
+    const shadowSheet = shadow.querySelector('style');
+    assert.equal(styleWrites.get(headSheet), 1);
+    assert.equal(styleWrites.get(shadowSheet), 1);
+    assert.equal(isMarked(document.getElementById('a')), true);
+    assert.equal(isMarked(document.getElementById('b')), true);
+    assert.equal(isMarked(shadow.getElementById('sh')), true);
+
+    // Second pass adding new style rules updates existing head and shadow sheets once each
+    api.apply([
+      ...baseFilters,
+      filt([op('css-selector', '#a')], act('style', 'padding: 2px !important')),
+      filt([op('css-selector', '#host'), op('shadow', '.s2')], act('style', 'margin: 1px !important')),
+    ], { observe: false });
+    assert.equal(styleWrites.get(headSheet), 2);
+    assert.equal(styleWrites.get(shadowSheet), 2);
+    assert.match(shadowSheet.textContent, /margin: 1px !important/);
+    assert.equal(isMarked(shadow.getElementById('sh2')), true);
   });
 });
 
@@ -811,5 +1206,100 @@ describe('compatibility gates', () => {
     button.setAttribute('disabled', '');
     await sleep(150);
     assert.equal(button.hasAttribute('disabled'), false);
+  });
+
+  test(':has() single-op CSS uses querySelector and multi-op short-circuits on first match', () => {
+    const { document, api, win } = setup(
+      '<section id="s1"><b class="b"></b></section><section id="s2"><i class="i"></i></section>'
+      + '<div id="d1"><span id="a1">Ad</span><span id="a2"><b>Later</b><i>!</i></span></div>',
+    );
+    let candidateQsa = 0;
+    const origQsa = win.Element.prototype.querySelectorAll;
+    win.Element.prototype.querySelectorAll = function (...args) {
+      candidateQsa++;
+      return origQsa.apply(this, args);
+    };
+    api.apply([filt([op('css-selector', 'section'), op('has', [op('css-selector', '.b')])])], { observe: false });
+    win.Element.prototype.querySelectorAll = origQsa;
+    assert.equal(candidateQsa, 0);
+    assert.equal(isMarked(document.getElementById('s1')), true);
+    assert.equal(isMarked(document.getElementById('s2')), false);
+
+    let reads = 0;
+    const second = document.getElementById('a2');
+    const desc = Object.getOwnPropertyDescriptor(win.Node.prototype, 'textContent');
+    Object.defineProperty(second, 'textContent', {
+      configurable: true,
+      get() {
+        reads++;
+        return desc.get.call(this);
+      },
+    });
+    api.apply(
+      [filt([op('css-selector', '#d1'), op('has', [op('css-selector', 'span'), op('has-text', 'Ad')])])],
+      { observe: false },
+    );
+    assert.equal(reads, 0);
+    assert.equal(isMarked(document.getElementById('d1')), true);
+  });
+
+  test('relative combinators, self-matching nested selectors, and :others() inside :has() work accurately', () => {
+    const { document, api } = setup(
+      '<div id="adj1"><h2 id="adj_hit">H</h2> text <span class="ad">Ad</span></div>'
+      + '<div id="adj2"><h2 id="adj_miss_el">H</h2> text <em>X</em><span class="ad">Ad</span></div>'
+      + '<div id="adj3"><h2 id="adj_miss_txt">H</h2> text <span class="ad">Ok</span></div>'
+      + '<div id="sib1"><h3 id="sib_hit">H</h3><p>x</p><em>E</em></div>'
+      + '<div id="sib2"><em>Before</em><h3 id="sib_miss">H</h3></div>'
+      + '<section class="box" id="box_with"><em>E</em></section>'
+      + '<section class="box" id="box_without"><span>S</span></section>'
+      + '<article id="art_is" class="target">Ad</article>'
+      + '<article id="art_where" class="w">x</article>'
+      + '<article id="art_not_keep" class="keep">Safe</article>'
+      + '<article id="art_not_other" class="keep">Other</article>',
+    );
+    api.apply([
+      filt([op('css-selector', 'h2'), op('has', [op('css-selector', '+ .ad'), op('has-text', 'Ad')])]),
+      filt([op('css-selector', 'h3'), op('if', [op('css-selector', '~ em')])]),
+      filt([op('css-selector', 'section.box'), op('if-not', [op('css-selector', '> em')])]),
+      filt([op('css-selector', 'article'), op('is', [op('css-selector', '.target'), op('has-text', 'Ad')])]),
+      filt([op('css-selector', 'article'), op('where', [op('css-selector', '.w')])]),
+      filt([op('css-selector', 'article.keep'), op('not', [op('css-selector', '.keep'), op('has-text', 'Safe')])]),
+    ], { observe: false });
+
+    assert.equal(isMarked(document.getElementById('adj_hit')), true);
+    assert.equal(isMarked(document.getElementById('adj_miss_el')), false);
+    assert.equal(isMarked(document.getElementById('adj_miss_txt')), false);
+    assert.equal(isMarked(document.getElementById('sib_hit')), true);
+    assert.equal(isMarked(document.getElementById('sib_miss')), false);
+    assert.equal(isMarked(document.getElementById('box_with')), false);
+    assert.equal(isMarked(document.getElementById('box_without')), true);
+    assert.equal(isMarked(document.getElementById('art_is')), true);
+    assert.equal(isMarked(document.getElementById('art_where')), true);
+    assert.equal(isMarked(document.getElementById('art_not_keep')), false);
+    assert.equal(isMarked(document.getElementById('art_not_other')), true);
+
+    // Single-op + combinator across text nodes
+    const singleAdj = setup(
+      '<div><h2 id="a">A</h2> text <span class="ad">Ad</span></div>'
+      + '<div><h2 id="b">B</h2> text <em>X</em><span class="ad">Ad</span></div>',
+    );
+    singleAdj.api.apply([filt([op('css-selector', 'h2'), op('has', [op('css-selector', '+ .ad')])])], { observe: false });
+    assert.equal(isMarked(singleAdj.document.getElementById('a')), true);
+    assert.equal(isMarked(singleAdj.document.getElementById('b')), false);
+
+    // :has() with :others() falls back to full evaluation
+    const withSibling = setup('<main id="m1"><b class="keep">x</b><i class="other">y</i></main>');
+    withSibling.api.apply(
+      [filt([op('css-selector', 'main'), op('has', [op('css-selector', '.keep'), op('others', '')])])],
+      { observe: false },
+    );
+    assert.equal(isMarked(withSibling.document.getElementById('m1')), true);
+
+    const noSibling = setup('<main id="m2"><b class="keep">x</b></main>');
+    noSibling.api.apply(
+      [filt([op('css-selector', 'main'), op('has', [op('css-selector', '.keep'), op('others', '')])])],
+      { observe: false },
+    );
+    assert.equal(isMarked(noSibling.document.getElementById('m2')), false);
   });
 });

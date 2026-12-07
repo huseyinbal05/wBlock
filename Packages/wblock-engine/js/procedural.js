@@ -21,6 +21,12 @@
   const SHADOW_POLL_MIN_MS = 1000;
   const SHADOW_POLL_MAX_MS = 8000;
   const THROTTLE_MAX_MS = 500;
+  const DOC_TEXT_MIN_CANDIDATES = 32;
+  const DOC_TEXT_MIN_FILTERS = 4;
+  const MERGE_BATCH_MAX = 24;
+  const REGEX_LITERAL = /^\/(.+)\/([imu]*)$/;
+  const UNSAFE_DOC_TEXT_RE = /[\^$]|\\[bB]|\(\?<?!/;
+  const BACKREF = /^\\(?:[1-9]|k)$/;
 
   const state = {
     filters: [],
@@ -43,6 +49,81 @@
     observed: false,
     observedRoots: new Set(),
     deps: null,
+    styleText: '',
+    stylesDirty: false,
+    sharedCss: new Set(),
+    docCheckCount: 0,
+    pass: null,
+  };
+
+  const queryDoc = (sel) => {
+    const queries = state.pass?.queries;
+    if (!queries || !state.sharedCss.has(sel)) return document.querySelectorAll(sel);
+    let cached = queries.get(sel);
+    if (!cached) {
+      cached = Array.from(document.querySelectorAll(sel));
+      queries.set(sel, cached);
+    }
+    return cached;
+  };
+
+  const queryDocAll = () => {
+    const p = state.pass;
+    if (p?.all) return p.all;
+    const all = p?.queries.get('*') || Array.from(document.querySelectorAll('*'));
+    const filtered = state.styleEl ? all.filter(el => el !== state.styleEl) : all;
+    if (p) p.all = filtered;
+    return filtered;
+  };
+
+  const getText = (el) => {
+    const first = el.firstChild;
+    if (!first) return '';
+    if (first === el.lastChild && first.nodeType === 3) return first.data;
+    const cache = state.pass?.text;
+    if (!cache) return el.textContent;
+    let text = cache.get(el);
+    if (text === undefined) {
+      text = el.textContent;
+      cache.set(el, text);
+    }
+    return text;
+  };
+
+  const getDocText = () => {
+    const p = state.pass;
+    if (!p) return null;
+    if (p.docText === undefined) p.docText = document.documentElement?.textContent ?? '';
+    return p.docText;
+  };
+
+  const passesDocChecks = (checks, text) => {
+    if (text === null) return true;
+    const cache = state.pass && (state.pass.docResults || (state.pass.docResults = new Map()));
+    for (let i = 0; i < checks.length; i++) {
+      const check = checks[i];
+      let ok = cache?.get(check);
+      if (ok === undefined) {
+        ok = check(text);
+        cache?.set(check, ok);
+      }
+      if (!ok) return false;
+    }
+    return true;
+  };
+
+  const getStyle = (el, pseudo) => {
+    const p = state.pass;
+    if (!p) return getComputedStyle(el, pseudo);
+    if (!p.styles) p.styles = new Map();
+    let map = p.styles.get(pseudo);
+    if (!map) p.styles.set(pseudo, (map = new WeakMap()));
+    let style = map.get(el);
+    if (!style) {
+      style = getComputedStyle(el, pseudo);
+      map.set(el, style);
+    }
+    return style;
   };
 
   // What the filters can depend on besides tree shape: attribute names, class
@@ -89,12 +170,39 @@
     else state.deps.attrs.add(name);
   };
 
-  const tokens = (s) => new Set(s ? fold(s).split(/\s+/) : []);
-  const tokensChanged = (wanted, before, after) => {
-    const a = tokens(before), b = tokens(after);
-    for (const t of a) if (!b.has(t) && wanted.has(t)) return true;
-    for (const t of b) if (!a.has(t) && wanted.has(t)) return true;
+  const isWs = (s, i) => {
+    const c = s.charCodeAt(i);
+    return c === 32 || (c >= 9 && c <= 13) || (c >= 160 && /\s/.test(s[i]));
+  };
+  const hasToken = (s, tok) => {
+    const n = s.length;
+    const len = tok.length;
+    for (let i = 0; i < n;) {
+      while (i < n && isWs(s, i)) i++;
+      if (i >= n) break;
+      const start = i;
+      while (i < n && !isWs(s, i)) i++;
+      if (i - start === len && s.startsWith(tok, start)) return true;
+    }
     return false;
+  };
+  const hasMissingWanted = (wanted, from, other) => {
+    const n = from.length;
+    for (let i = 0; i < n;) {
+      while (i < n && isWs(from, i)) i++;
+      if (i >= n) break;
+      const start = i;
+      while (i < n && !isWs(from, i)) i++;
+      const tok = from.slice(start, i);
+      if (wanted.has(tok) && !hasToken(other, tok)) return true;
+    }
+    return false;
+  };
+  const tokensChanged = (wanted, before, after) => {
+    if (before === after || !wanted.size) return false;
+    const a = before ? fold(before) : '';
+    const b = after ? fold(after) : '';
+    return a !== b && (hasMissingWanted(wanted, a, b) || hasMissingWanted(wanted, b, a));
   };
 
   const hasElementNode = (list) => {
@@ -142,17 +250,27 @@
     return (q === '"' || q === "'") && s.length > 1 && s.endsWith(q) ? s.slice(1, -1) : s;
   };
 
+  const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
   // uBO regexFromString: `/re/flags` is a regex, anything else is a literal substring
   // (whole string when `exact`).
-  const toRegex = (s, exact = false) => {
-    if (s === '') return /^/;
-    const m = /^\/(.+)\/([imu]*)$/.exec(s);
-    if (m) return new RegExp(m[1], m[2]);
-    const literal = s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return new RegExp(exact ? `^${literal}$` : literal);
+  const toMatcher = (s, exact = false) => {
+    if (s === '') return () => true;
+    const m = REGEX_LITERAL.exec(s);
+    if (m) {
+      const re = new RegExp(m[1], m[2]);
+      return (v) => re.test(v);
+    }
+    return exact ? (v) => v === s : (v) => v.includes(s);
   };
 
-  const filter = (pred) => (els) => els.filter(pred);
+  const filter = (pred) => {
+    const fn = (els) => els.filter(pred);
+    fn.pred = pred;
+    return fn;
+  };
+  const noopOp = (els) => els;
+  noopOp.pred = () => true;
 
   const expand = (fn) => (els) => {
     const out = new Set();
@@ -170,28 +288,56 @@
     return out;
   };
 
+  const siblingIndex = (el) => {
+    let i = 1;
+    for (let p = el.previousElementSibling; p; p = p.previousElementSibling) i++;
+    return i;
+  };
+
+  const relativeQuery = (el, trimmed) => {
+    const comb = trimmed[0];
+    if (comb === '+' || comb === '~') {
+      const parent = el.parentElement;
+      return parent ? [parent, `:scope > :nth-child(${siblingIndex(el)}) ${trimmed}`] : null;
+    }
+    return [el, ':scope ' + trimmed];
+  };
+
   // Mirrors uBO's spath handling: a leading >, + or ~ is relative to each element,
   // a leading space is a descendant search, anything else tests the element itself.
   const cssOp = (arg) => {
     const t = arg.trimStart();
     const comb = t[0];
-    if (comb === '>') return expand(el => Array.from(el.querySelectorAll(':scope ' + t)));
-    if (comb === '+' || comb === '~') {
-      // querySelectorAll on the parent preserves the whole relative chain.
-      return expand(el => {
-        const parent = el.parentElement;
-        if (!parent) return [];
-        const index = Array.from(parent.children).indexOf(el) + 1;
-        return Array.from(parent.querySelectorAll(`:scope > :nth-child(${index}) ${t}`));
+    if (comb === '>' || comb === '+' || comb === '~' || arg !== t) {
+      // querySelectorAll on the parent for +/~ preserves the whole relative chain.
+      return expand((el) => {
+        const q = relativeQuery(el, t);
+        return q ? Array.from(q[0].querySelectorAll(q[1])) : [];
       });
     }
-    if (arg !== t) return expand((el) => Array.from(el.querySelectorAll(':scope ' + t)));
     return filter((el) => el.matches(arg));
   };
 
+  const canPrecheckRegex = (pattern) =>
+    !UNSAFE_DOC_TEXT_RE.test(pattern.replace(/\\.|\[(?:\\.|[^\]])*\]/g, (m) => (m === '\\b' || m === '\\B' ? m : '')));
+
+  const makeTextFilter = (match, docCheck) => {
+    const fn = filter((el) => match(getText(el)));
+    if (docCheck) fn.docCheck = docCheck;
+    return fn;
+  };
+
   const hasText = (arg) => {
-    const re = toRegex(unquote(arg));
-    return filter((el) => re.test(el.textContent));
+    const raw = unquote(arg);
+    if (raw === '') return makeTextFilter(() => true, null);
+    const m = REGEX_LITERAL.exec(raw);
+    if (m) {
+      const re = new RegExp(m[1], m[2]);
+      const match = (v) => re.test(v);
+      return makeTextFilter(match, canPrecheckRegex(m[1]) ? match : null);
+    }
+    const match = (v) => v.includes(raw);
+    return makeTextFilter(match, match);
   };
 
   // uBO compileMatchAttrArgument, shared by matches-attr and matches-prop:
@@ -206,10 +352,16 @@
 
   const matchesAttr = (arg) => {
     const [name, raw] = nameValue(arg);
-    const key = toRegex(name, true);
-    const value = raw === null ? null : toRegex(raw, true);
+    const matchValue = raw === null ? null : toMatcher(raw, true);
+    if (!REGEX_LITERAL.test(name) && name !== '' && name === name.toLowerCase()) {
+      return filter((el) => {
+        const v = el.getAttribute(name);
+        return v !== null && (!matchValue || matchValue(v));
+      });
+    }
+    const matchKey = toMatcher(name, true);
     return filter((el) =>
-      el.getAttributeNames().some((n) => key.test(n) && (!value || value.test(el.getAttribute(n)))),
+      el.getAttributeNames().some((n) => matchKey(n) && (!matchValue || matchValue(el.getAttribute(n)))),
     );
   };
 
@@ -221,19 +373,19 @@
     const i = arg.indexOf(':');
     if (i < 0) throw new Error('matches-css: expected name: value');
     const name = arg.slice(0, i).trim();
-    const re = toRegex(arg.slice(i + 1).trim(), true);
-    return filter((el) => re.test(getComputedStyle(el, pseudo).getPropertyValue(name)));
+    const match = toMatcher(arg.slice(i + 1).trim(), true);
+    return filter((el) => match(getStyle(el, pseudo).getPropertyValue(name)));
   };
 
   const pathGate = (arg) => {
-    const re = toRegex(unquote(arg).replace(/[^\x00-\x7F]/g, encodeURIComponent));
-    return () => re.test(location.pathname + location.search);
+    const match = toMatcher(unquote(arg).replace(/[^\x00-\x7F]/g, encodeURIComponent));
+    return () => match(location.pathname + location.search);
   };
 
   const minTextLength = (arg) => {
     if (!/^\d+$/.test(arg)) throw new Error('min-text-length: expected integer');
     const min = Number(arg);
-    return filter((el) => el.textContent.length >= min);
+    return filter((el) => getText(el).length >= min);
   };
 
   // uBO upward: an integer climbs that many parents (1-255); otherwise closest() from the parent.
@@ -262,15 +414,15 @@
 
   const matchesProperty = (arg) => {
     const [path, raw] = nameValue(arg);
-    const value = raw === null ? null : toRegex(raw, true);
+    const matchValue = raw === null ? null : toMatcher(raw, true);
     // Regex path components may contain dots; split only outside /regex/.
     const parts = path.match(/\/(?:\\.|[^/])+\/|[^.]+/g).map(part =>
-      part.startsWith('/') ? toRegex(part, true) : part);
+      part.startsWith('/') ? toMatcher(part, true) : part);
     const matches = (object, index) => {
-      if (index === parts.length) return object !== undefined && (!value || value.test(String(object)));
+      if (index === parts.length) return object !== undefined && (!matchValue || matchValue(String(object)));
       if (object == null) return false;
       const part = parts[index];
-      const keys = typeof part === 'string' ? [part] : Object.getOwnPropertyNames(object).filter(key => part.test(key));
+      const keys = typeof part === 'string' ? [part] : Object.getOwnPropertyNames(object).filter(part);
       return keys.some(key => {
         try { return matches(object[key], index + 1); } catch { return false; }
       });
@@ -369,7 +521,9 @@
     const run = compileSelector(arg);
     const self = type === 'not' || type === 'is' || type === 'where';
     const negate = type === 'not' || type === 'if-not';
-    return filter(el => (run(el, self).length !== 0) !== negate);
+    const fn = filter(el => run.exists(el, self) !== negate);
+    if (!negate && run.docChecks.length) fn.docChecks = run.docChecks;
+    return fn;
   };
 
   // Document-level guards that do not depend on candidate elements; checking them
@@ -388,7 +542,7 @@
     ['others', others],
     ['shadow', shadow],
     // The shared observer already watches attributes throughout each subtree.
-    ['watch-attr', () => els => els],
+    ['watch-attr', () => noopOp],
     ...['has', 'if', 'if-not', 'not', 'is', 'where'].map(type => [type, arg => nested(arg, type)]),
     ['matches-attr', matchesAttr],
     ['matches-css', matchesCss],
@@ -399,20 +553,15 @@
     ['xpath', (a) => expand((el) => xpathNodes(unquote(a), el))],
   ]);
 
-  // Generated attribute per style text; one rule per style in a single <style> element.
+  // Generated attribute per style text; buffered into state.styleText and flushed once per pass.
   const styleAttr = (css, pseudo = '') => {
-    let attr = state.styles.get(pseudo + css);
+    const key = pseudo + css;
+    let attr = state.styles.get(key);
     if (attr) return attr;
     attr = token();
-    state.styles.set(pseudo + css, attr);
-    if (!state.styleEl) {
-      const parent = document.head || document.documentElement;
-      if (!parent) return attr;
-      state.styleEl = document.createElement('style');
-      parent.append(state.styleEl);
-    }
-    state.styleEl.textContent += `[${attr}]${pseudo}{${css}}\n`;
-    for (const sheet of state.shadowStyles.values()) sheet.textContent = state.styleEl.textContent;
+    state.styles.set(key, attr);
+    state.styleText += `[${attr}]${pseudo}{${css}}\n`;
+    state.stylesDirty = true;
     return attr;
   };
 
@@ -432,20 +581,139 @@
         };
       }
       case 'remove-attr': {
-        const re = toRegex(unquote(arg), true);
+        const match = toMatcher(unquote(arg), true);
         return (el) => {
-          for (const n of el.getAttributeNames()) if (re.test(n)) el.removeAttribute(n);
+          for (const n of el.getAttributeNames()) if (match(n)) el.removeAttribute(n);
         };
       }
       case 'remove-class': {
-        const re = toRegex(unquote(arg), true);
+        const match = toMatcher(unquote(arg), true);
         return (el) => {
-          for (const c of Array.from(el.classList)) if (re.test(c)) el.classList.remove(c);
+          for (const c of Array.from(el.classList)) if (match(c)) el.classList.remove(c);
         };
       }
       default:
         throw new Error('unknown action');
     }
+  };
+
+  const buildSelector = (gates, rest, ops) => {
+    const head = rest[0];
+    const headCss = head?.type === 'css-selector' ? head.arg.trim() : null;
+    const headCombinator = headCss !== null && /^[>+~]/.test(headCss);
+    const headCssRelative = headCss !== null && (headCombinator || head.arg !== head.arg.trimStart());
+    const headXpath = head?.type === 'xpath' ? unquote(head.arg) : null;
+    const hasOthers = rest.some((s) => s.type === 'others');
+    const hasShadow = rest.some((s) => s.type === 'shadow');
+    const docChecks = [];
+    if (!hasShadow) {
+      for (let i = 0; i < ops.length; i++) {
+        if (ops[i].docCheck) docChecks.push(ops[i].docCheck);
+        if (ops[i].docChecks) docChecks.push(...ops[i].docChecks);
+      }
+    }
+    const matchesEl = (el, startOp) => {
+      let i = startOp;
+      for (; i < ops.length; i++) {
+        const pred = ops[i].pred;
+        if (!pred) break;
+        if (!pred(el)) return false;
+      }
+      if (i === ops.length) return true;
+      let els = [el];
+      for (; i < ops.length && els.length; i++) els = ops[i](els);
+      return els.length !== 0;
+    };
+    const matchesAny = (candidates, startOp) => {
+      for (let i = 0; i < candidates.length; i++) {
+        if (matchesEl(candidates[i], startOp)) return true;
+      }
+      return false;
+    };
+    const run = (root = document, self = false) => {
+      for (let i = 0; i < gates.length; i++) if (!gates[i]()) return [];
+      const p = root === document && !hasShadow ? state.pass : null;
+      if (p && p.docText !== undefined && docChecks.length
+        && (headCss === null || state.docCheckCount >= DOC_TEXT_MIN_FILTERS)
+        && !passesDocChecks(docChecks, p.docText)) {
+        return [];
+      }
+      let list;
+      let skip = 0;
+      if (headCss !== null) {
+        if (self) list = headCssRelative ? ops[0]([root]) : (root.matches(headCss) ? [root] : []);
+        else if (headCombinator) list = ops[0]([root]);
+        else list = root === document ? queryDoc(headCss) : root.querySelectorAll(headCss);
+        skip = 1;
+      } else if (headXpath !== null) {
+        list = xpathNodes(headXpath, root);
+        skip = 1;
+      } else if (root === document) {
+        if (p && docChecks.length && !passesDocChecks(docChecks, getDocText())) return [];
+        list = queryDocAll();
+      } else {
+        list = [root];
+      }
+      if (!list.length) return [];
+      if (p && docChecks.length && state.docCheckCount >= DOC_TEXT_MIN_FILTERS
+        && list.length >= DOC_TEXT_MIN_CANDIDATES && !passesDocChecks(docChecks, getDocText())) {
+        return [];
+      }
+      if (skip === ops.length) return list;
+      let els;
+      if (ops[skip].pred) {
+        let end = skip + 1;
+        while (end < ops.length && ops[end].pred) end++;
+        els = [];
+        for (let i = 0; i < list.length; i++) {
+          const el = list[i];
+          let ok = true;
+          for (let j = skip; j < end; j++) {
+            if (!ops[j].pred(el)) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) els.push(el);
+        }
+        skip = end;
+      } else {
+        els = Array.isArray(list) ? list : Array.from(list);
+      }
+      for (let i = skip; i < ops.length && els.length; i++) els = ops[i](els);
+      return els;
+    };
+    run.headCss = !headCombinator && headCss !== null ? headCss : null;
+    run.docChecks = hasShadow ? [] : docChecks;
+    run.exists = (root = document, self = false) => {
+      for (let i = 0; i < gates.length; i++) if (!gates[i]()) return false;
+      if (!hasShadow && docChecks.length && state.pass?.docText !== undefined && state.docCheckCount >= DOC_TEXT_MIN_FILTERS
+        && (state.shadowRoots.size === 0 || root === document || root.getRootNode() === document)
+        && !passesDocChecks(docChecks, state.pass.docText)) {
+        return false;
+      }
+      if (hasOthers) return run(root, self).length !== 0;
+      if (headCss !== null) {
+        if (self && !headCssRelative) {
+          return root.matches(headCss) && (ops.length === 1 || matchesEl(root, 1));
+        }
+        if (self || headCombinator) {
+          const q = relativeQuery(root, headCss);
+          if (!q) return false;
+          if (ops.length === 1) return q[0].querySelector(q[1]) !== null;
+          return matchesAny(q[0].querySelectorAll(q[1]), 1);
+        }
+        if (ops.length === 1) return root.querySelector(headCss) !== null;
+        const candidates = root === document ? queryDoc(headCss) : root.querySelectorAll(headCss);
+        return matchesAny(candidates, 1);
+      }
+      if (headXpath !== null) {
+        const candidates = xpathNodes(headXpath, root);
+        return ops.length === 1 ? candidates.length !== 0 : matchesAny(candidates, 1);
+      }
+      return root === document ? matchesAny(queryDocAll(), 0) : matchesEl(root, 0);
+    };
+    return run;
   };
 
   const compileSelector = (selector) => {
@@ -468,27 +736,54 @@
         ops.push(run);
       }
     }
-    const head = rest[0];
-    const headCss = head?.type === 'css-selector' ? head.arg.trim() : null;
-    const headCssRelative = headCss !== null && (/^[>+~]/.test(headCss) || head.arg !== head.arg.trimStart());
-    const headXpath = head?.type === 'xpath' ? unquote(head.arg) : null;
-    return (root = document, self = false) => {
-      for (let i = 0; i < gates.length; i++) if (!gates[i]()) return [];
-      let els;
-      let skip = 0;
-      if (headCss !== null) {
-        if (self) els = headCssRelative ? ops[0]([root]) : (root.matches(headCss) ? [root] : []);
-        else els = /^[>+~]/.test(headCss) ? ops[0]([root]) : Array.from(root.querySelectorAll(headCss));
-        skip = 1;
-      } else if (headXpath !== null) {
-        els = xpathNodes(headXpath, root);
-        skip = 1;
-      } else {
-        els = root === document ? Array.from(document.querySelectorAll('*')).filter(el => el !== state.styleEl) : [root];
-      }
-      for (let i = skip; i < ops.length && els.length; i++) els = ops[i](els);
-      return els;
-    };
+    return buildSelector(gates, rest, ops);
+  };
+
+  const hasBackref = (pattern) => {
+    let found = false;
+    pattern.replace(/\\./g, (m) => {
+      if (BACKREF.test(m)) found = true;
+      return '';
+    });
+    return found;
+  };
+
+  const parseMergeable = (parsed) => {
+    if (!parsed || parsed.action) return null;
+    const sel = parsed.selector;
+    if (!Array.isArray(sel)) return null;
+    let headCss = '';
+    let step;
+    if (sel.length === 1) {
+      step = sel[0];
+    } else if (sel.length === 2 && sel[0]?.type === 'css-selector' && typeof sel[0].arg === 'string') {
+      const trimmed = sel[0].arg.trim();
+      if (!trimmed || /^[>+~]/.test(trimmed)) return null;
+      headCss = trimmed;
+      step = sel[1];
+    } else {
+      return null;
+    }
+    if (step?.type !== 'has-text' || typeof step.arg !== 'string' || step.arg === '') return null;
+    const raw = unquote(step.arg);
+    if (!raw) return null;
+    const m = REGEX_LITERAL.exec(raw);
+    if (!m) return { headCss, flags: '', src: escapeRegex(raw), docSafe: true, parsed };
+    if (m[2].includes('u') || m[2].includes('m') || hasBackref(m[1])) return null;
+    new RegExp(m[1], m[2]);
+    return { headCss, flags: m[2], src: `(?:${m[1]})`, docSafe: canPrecheckRegex(m[1]), parsed };
+  };
+
+  const compileMergedHasText = (headCss, re, docSafe) => {
+    if (headCss) trackCss(headCss);
+    state.deps.text = true;
+    const match = (v) => re.test(v);
+    const textOp = makeTextFilter(match, docSafe ? match : null);
+    const rest = headCss
+      ? [{ type: 'css-selector', arg: headCss }, { type: 'has-text', arg: '' }]
+      : [{ type: 'has-text', arg: '' }];
+    const ops = headCss ? [cssOp(headCss), textOp] : [textOp];
+    return { dead: false, run: buildSelector([], rest, ops), act: compileAction(undefined) };
   };
 
   const compileFilter = (json) => {
@@ -521,30 +816,69 @@
   };
 
   const pass = () => {
-    if (state.styleEl && !state.styleEl.isConnected) {
-      const parent = document.head || document.documentElement;
-      if (parent) parent.append(state.styleEl);
+    const pending = [];
+    state.pass = { queries: new Map(), text: new WeakMap(), all: null, styles: null, docText: undefined, docResults: null };
+    try {
+      for (const f of state.filters) {
+        if (f.dead) continue;
+        try {
+          const els = f.run();
+          if (els.length) pending.push(f, els);
+        } catch {
+          // A filter that fails on this page (bad selector, regex or xpath) cannot start working later.
+          f.dead = true;
+        }
+      }
+    } finally {
+      state.pass = null;
     }
+
     const next = new Map();
+    let newShadowRoots = null;
     const mark = (el, attr) => {
       const root = el.getRootNode();
       if (root.host && !state.shadowStyles.has(root)) {
-        const sheet = document.createElement('style');
-        sheet.textContent = state.styleEl.textContent;
-        root.append(sheet);
-        state.shadowStyles.set(root, sheet);
+        if (!newShadowRoots) newShadowRoots = new Set();
+        newShadowRoots.add(root);
       }
       let set = next.get(el);
       if (!set) next.set(el, (set = new Set()));
       set.add(attr);
     };
-    for (const f of state.filters) {
-      if (f.dead) continue;
+    for (let i = 0; i < pending.length; i += 2) {
+      const f = pending[i];
+      const els = pending[i + 1];
       try {
-        for (const el of f.run()) f.act(el, mark);
+        for (let j = 0; j < els.length; j++) {
+          const el = els[j];
+          if (el.isConnected) f.act(el, mark);
+        }
       } catch {
-        // A filter that fails on this page (bad selector, regex or xpath) cannot start working later.
         f.dead = true;
+      }
+    }
+    if (state.styleText) {
+      if (!state.styleEl) {
+        state.styleEl = document.createElement('style');
+        state.styleEl.textContent = state.styleText;
+      } else if (state.stylesDirty) {
+        state.styleEl.textContent = state.styleText;
+      }
+      if (!state.styleEl.isConnected) (document.head || document.documentElement)?.append(state.styleEl);
+    }
+    if (state.stylesDirty) {
+      for (const [root, sheet] of state.shadowStyles) {
+        if (root.host.isConnected) sheet.textContent = state.styleText;
+      }
+      state.stylesDirty = false;
+    }
+    if (newShadowRoots) {
+      for (const root of newShadowRoots) {
+        if (!root.host.isConnected || state.shadowStyles.has(root)) continue;
+        const sheet = document.createElement('style');
+        sheet.textContent = state.styleText;
+        root.append(sheet);
+        state.shadowStyles.set(root, sheet);
       }
     }
     for (const [el, attrs] of state.marks) {
@@ -552,6 +886,10 @@
       for (const a of attrs) if (!cur || !cur.has(a)) el.removeAttribute(a);
     }
     for (const [el, attrs] of next) {
+      if (!el.isConnected) {
+        next.delete(el);
+        continue;
+      }
       for (const a of attrs) if (!el.hasAttribute(a)) el.setAttribute(a, '');
     }
     state.marks = next;
@@ -669,15 +1007,63 @@
     state.shadowProbes = [];
     state.shadowRoots.clear();
     state.filters = [];
+    state.sharedCss.clear();
     state.deps = newDeps();
     state.lastPassAt = 0;
     state.lastPassCost = 0;
-    for (const json of filters || []) {
+    const pushFilter = (parsed) => {
       try {
-        state.filters.push(compileFilter(json));
+        state.filters.push(compileFilter(parsed));
       } catch {
         // A malformed filter is skipped; the others still apply.
       }
+    };
+    const mergeBuckets = new Map();
+    for (const json of filters || []) {
+      try {
+        const parsed = typeof json === 'string' ? JSON.parse(json) : json;
+        const mergeable = parseMergeable(parsed);
+        if (mergeable) {
+          const key = `${mergeable.headCss}\0${mergeable.flags}\0${mergeable.docSafe ? 1 : 0}`;
+          let bucket = mergeBuckets.get(key);
+          if (!bucket) {
+            bucket = { headCss: mergeable.headCss, flags: mergeable.flags, docSafe: mergeable.docSafe, entries: [] };
+            mergeBuckets.set(key, bucket);
+          }
+          bucket.entries.push(mergeable);
+        } else {
+          state.filters.push(compileFilter(parsed));
+        }
+      } catch {
+        // A malformed filter is skipped; the others still apply.
+      }
+    }
+    for (const { headCss, flags, docSafe, entries } of mergeBuckets.values()) {
+      for (let i = 0; i < entries.length; i += MERGE_BATCH_MAX) {
+        const chunk = entries.slice(i, i + MERGE_BATCH_MAX);
+        if (chunk.length === 1) {
+          pushFilter(chunk[0].parsed);
+          continue;
+        }
+        try {
+          const re = new RegExp(chunk.map((e) => e.src).join('|'), flags);
+          state.filters.push(compileMergedHasText(headCss, re, docSafe));
+        } catch {
+          for (const entry of chunk) pushFilter(entry.parsed);
+        }
+      }
+    }
+    const cssCounts = new Map();
+    state.docCheckCount = 0;
+    for (const f of state.filters) {
+      const css = f.run.headCss;
+      if (css) {
+        cssCounts.set(css, (cssCounts.get(css) || 0) + 1);
+        if (f.run.docChecks.length) state.docCheckCount++;
+      }
+    }
+    for (const [css, count] of cssCounts) {
+      if (count >= 2) state.sharedCss.add(css);
     }
     state.observe = options?.observe !== false;
     sync(true);
