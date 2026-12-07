@@ -58,17 +58,23 @@ const loadBackground = ({
   dnrUpdateHandler = async () => {},
   removeParamHandler = null,
   tabMessageHandler = async () => ({}),
+  tabsById = null,
 }) => {
   const state = {
     storage,
+    storageSets: [],
     nativeMessages: [],
     cssInserted: [],
     executed: [],
+    removedTabs: [],
     onMessage: null,
     nativePortMessage: null,
     tabQueries: 0,
     tabMessages: [],
-    dnrUpdates: []
+    dnrUpdates: [],
+    onTabCreatedListeners: [],
+    onTabUpdatedListeners: [],
+    onTabRemovedListeners: []
   };
 
   const defaultNative = async message => {
@@ -106,21 +112,25 @@ const loadBackground = ({
           }
           return { ...state.storage };
         },
-        set: async items => { Object.assign(state.storage, items); },
+        set: async items => {
+          state.storageSets.push(items);
+          Object.assign(state.storage, items);
+        },
         remove: async key => { delete state.storage[key]; }
       }
     },
     tabs: {
       query: async () => { state.tabQueries += 1; return [{ id: 7 }]; },
-      get: async () => ({}),
+      get: async id => (tabsById ? tabsById.get(id) : {}),
+      remove: async id => { state.removedTabs.push(id); },
       sendMessage: async (tabId, message) => {
         state.tabMessages.push({ tabId, message });
         return tabMessageHandler(tabId, message);
       },
-      onUpdated: { addListener: fn => { state.onTabUpdated = fn; } },
+      onUpdated: { addListener: fn => { state.onTabUpdated = fn; state.onTabUpdatedListeners.push(fn); } },
       onActivated: listenerStub,
-      onCreated: listenerStub,
-      onRemoved: listenerStub
+      onCreated: { addListener: fn => { state.onTabCreatedListeners.push(fn); } },
+      onRemoved: { addListener: fn => { state.onTabRemovedListeners.push(fn); } }
     },
     scripting: {
       executeScript: async injection => {
@@ -608,23 +618,32 @@ for (const message of [
   );
 }
 
-// A failed file must remain retryable without replaying completed scriptlets.
+// Independent scriptlet files run concurrently in dispatch order, and a failed
+// file remains retryable without replaying completed scriptlets.
 {
   const scriptlets = [["set-constant", "probe", "1"], ["prevent-fetch", "adsbygoogle"]];
   const page = vm.createContext({});
   const installed = [];
-  let firstCompleted = false;
-  let secondStartedAfterFirst;
+  const dispatchOrder = [];
+  let firstInFlight = false;
+  let secondStartedConcurrently = false;
   let unavailable = true;
   const state = loadBackground({
     nativeHandler: () => ({ payload: makeConfig([], 19, [], scriptlets) }),
     executeScript: async injection => {
-      if (injection.func) vm.runInContext(`(${injection.func})(...${JSON.stringify(injection.args)})`, page);
-      if (injection.files?.includes("scriptlets/set-constant.js")) {
-        await sleep(5);
-        firstCompleted = true;
+      if (injection.func) {
+        const result = vm.runInContext(`(${injection.func})(...${JSON.stringify(injection.args)})`, page);
+        return [{ result }];
       }
-      if (injection.files?.includes("scriptlets/prevent-fetch.js")) secondStartedAfterFirst ??= firstCompleted;
+      if (injection.files) dispatchOrder.push(...injection.files);
+      if (injection.files?.includes("scriptlets/set-constant.js")) {
+        firstInFlight = true;
+        await sleep(10);
+        firstInFlight = false;
+      }
+      if (injection.files?.includes("scriptlets/prevent-fetch.js") && firstInFlight) {
+        secondStartedConcurrently = true;
+      }
       if (unavailable && injection.files?.includes("scriptlets/prevent-fetch.js")) {
         return [{ error: "Script execution target not found" }];
       }
@@ -638,7 +657,9 @@ for (const message of [
   });
   const sender = topFrameSender("https://injection.example/");
   const response = await state.onMessage({ type: "InitContentScript" }, sender);
-  check("scriptlet files retain their execution order", secondStartedAfterFirst === true);
+  check("scriptlet files dispatch in rule order and execute concurrently",
+    JSON.stringify(dispatchOrder) === JSON.stringify(["scriptlets/set-constant.js", "scriptlets/prevent-fetch.js"])
+      && secondStartedConcurrently === true);
   check("normal frame hands back only failed scriptlets", JSON.stringify(response?.payload?.scriptlets) === JSON.stringify([scriptlets[1]]));
   const failed = await state.onMessage({ action: "wblock:injectScriptlets", scriptlets: [scriptlets[1]] }, sender);
   check("failed scriptlet execution is not acknowledged", failed?.injected === false && JSON.stringify(failed.failedScriptlets) === JSON.stringify([scriptlets[1]]));
@@ -1580,6 +1601,167 @@ for (const rejectAtInstall of [false, true]) {
   const after = state.nativeMessages.filter(m => m && m.type === "InitContentScript").length;
   check("setSiteCosmeticFilteringState invalidates cached cosmetic config", after === before + 1);
 }
+
+// Combined procedural injection + apply(): cold frame uses 2 executeScript hops (queue + procedural.js)
+// instead of 3, and warm frame uses 1 hop; unavailable target stops after 1 hop.
+{
+  const proceduralBundle = readFileSync(path.join(repoRoot, "wBlock Scripts (iOS)", "Resources", "procedural.js"), "utf8");
+  const procedural = ['{"selector":[{"type":"css-selector","arg":"div"},{"type":"has-text","arg":"Ad"}]}'];
+  for (const [label, source] of [["extension-src", canonicalSource], ["minified bundle", bundleSource]]) {
+    const appliedCalls = [];
+    const page = vm.createContext({
+      MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+      document: {
+        compatMode: "CSS1Compat",
+        head: { append() {} },
+        documentElement: { append() {} },
+        createElement: () => ({ textContent: "", isConnected: true, remove() {} }),
+        querySelectorAll: () => [],
+        visibilityState: "visible",
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      setTimeout,
+      clearTimeout,
+    });
+    const state = loadBackground({
+      source,
+      nativeHandler: () => ({ payload: makeConfig([], 21, procedural) }),
+      executeScript: async injection => {
+        if (typeof injection.func === "function") {
+          const result = vm.runInContext(`(${injection.func})(...${JSON.stringify(injection.args)})`, page);
+          return [{ result }];
+        }
+        if (injection.files?.includes("procedural.js")) {
+          const result = vm.runInContext(proceduralBundle, page);
+          const origApply = page.wbeProcedural.apply;
+          page.wbeProcedural.apply = filters => { appliedCalls.push(filters); return origApply(filters); };
+          return [{ result }];
+        }
+        return [{}];
+      }
+    });
+    const cold = await state.onMessage({ action: "wblock:injectProcedural", procedural }, topFrameSender("https://proc-hop.example/"));
+    check(`[${label}] cold procedural injection combines load + apply into 2 executeScript calls`,
+      cold?.injected === true && state.executed.length === 2
+        && typeof state.executed[0].func === "function"
+        && state.executed[1].files?.[0] === "procedural.js"
+        && page[Symbol.for("wbe.pendingProcedural")] === undefined);
+
+    state.executed.length = 0;
+    const warm = await state.onMessage({ action: "wblock:injectProcedural", procedural }, topFrameSender("https://proc-hop.example/"));
+    check(`[${label}] warm procedural injection applies in 1 executeScript call`,
+      warm?.injected === true && state.executed.length === 1 && appliedCalls.length === 1);
+
+    const deadState = loadBackground({
+      source,
+      nativeHandler: () => ({ payload: makeConfig([], 21) }),
+      executeScript: async () => []
+    });
+    const dead = await deadState.onMessage({ action: "wblock:injectProcedural", procedural }, topFrameSender("https://proc-dead.example/"));
+    check(`[${label}] unavailable frame aborts procedural injection after first hop`,
+      dead?.injected === false && deadState.executed.length === 1);
+  }
+}
+
+// checkPopup never pollutes the frame config LRU cache or triggers persistConfigCache().
+await Promise.all([["extension-src", canonicalSource], ["minified bundle", bundleSource]].map(async ([label, source]) => {
+  const tabsById = new Map([
+    [1, { id: 1, url: "https://opener.example/page" }]
+  ]);
+  const state = loadBackground({
+    source,
+    tabsById,
+    nativeHandler: message => {
+      if (message?.action === "getBlockingState") return { disabled: false, paused: false };
+      const url = message?.payload?.url || "";
+      if (url.startsWith("wbe-popup-")) {
+        return { payload: { css: [], procedural: [], scriptlets: [], engineTimestamp: 50, popup_blocked: true, disabled: false, paused: false } };
+      }
+      return { payload: makeConfig(["#real-page"], 50, [], [], { disabled: false, paused: false }) };
+    }
+  });
+  await sleep(20);
+  const pageUrl = "https://keep-me.example/";
+  await state.onMessage({ type: "InitContentScript" }, topFrameSender(pageUrl));
+  await sleep(1100);
+  const setsBeforePopups = state.storageSets.filter(item => Object.hasOwn(item, CACHE_KEY)).length;
+
+  for (let i = 0; i < 140; i += 1) {
+    const tabId = 100 + i;
+    const targetUrl = `https://popup-ad-${i}.example/`;
+    tabsById.set(tabId, { id: tabId, url: targetUrl, openerTabId: 1 });
+    for (const listener of state.onTabCreatedListeners) {
+      listener({ id: tabId, url: targetUrl });
+    }
+    if (i === 69) await sleep(20);
+  }
+  await sleep(1100);
+
+  const setsAfterPopups = state.storageSets.filter(item => Object.hasOwn(item, CACHE_KEY)).length;
+  const persistedEntries = state.storage[CACHE_KEY]?.entries || [];
+  check(`[${label}] checkPopup blocks matching popup tabs`, state.removedTabs.length === 140);
+  check(`[${label}] checkPopup never inserts popup keys into persisted cache`,
+    !persistedEntries.some(([key]) => key.startsWith("wbe-popup-")));
+  check(`[${label}] checkPopup never triggers persistConfigCache storage rewrites`,
+    setsAfterPopups === setsBeforePopups);
+
+  const nativeBeforeHit = state.nativeMessages.filter(m => m?.payload?.url === pageUrl).length;
+  await state.onMessage({ type: "InitContentScript" }, topFrameSender(pageUrl));
+  const nativeAfterHit = state.nativeMessages.filter(m => m?.payload?.url === pageUrl).length;
+  check(`[${label}] 140 popup checks do not evict cached pages from the 128-entry LRU`,
+    nativeAfterHit === nativeBeforeHit);
+}));
+
+// persistConfigCache skips redundant storage rewrites on unchanged warmup, subframes,
+// and LRU-reordering revalidations with identical configs, while persisting actual value changes.
+await Promise.all([["extension-src", canonicalSource], ["minified bundle", bundleSource]].map(async ([label, source]) => {
+  const pageUrl = "https://dirty-track.example/";
+  const otherPageUrl = "https://dirty-track-other.example/";
+  let currentCss = ["#initial-ad"];
+  const state = loadBackground({
+    source,
+    storage: {
+      [CACHE_KEY]: {
+        schemaVersion: 2,
+        engineTimestamp: 77,
+        entries: [
+          [`${pageUrl}#`, makeConfig(["#initial-ad"], 77, [], [], { disabled: false, paused: false })],
+          [`${otherPageUrl}#`, makeConfig(["#other-ad"], 77, [], [], { disabled: false, paused: false })]
+        ]
+      }
+    },
+    nativeHandler: message => {
+      if (message?.action === "getBlockingState") return { disabled: false, paused: false };
+      return { payload: makeConfig(currentCss.slice(), 77, [], [], { disabled: false, paused: false }) };
+    }
+  });
+  const countCacheWrites = () => state.storageSets.filter(item => Object.hasOwn(item, CACHE_KEY)).length;
+
+  await sleep(1100);
+  check(`[${label}] startup hydration + unchanged warmup performs 0 config cache writes`,
+    countCacheWrites() === 0);
+
+  // Subframe lookup should not trigger a top-frame storage rewrite.
+  await state.onMessage({ type: "InitContentScript" }, frameSender("https://sub.dirty-track.example/embed", pageUrl));
+  await sleep(1100);
+  check(`[${label}] subframe lookup performs 0 config cache writes`, countCacheWrites() === 0);
+
+  // Revalidating the older entry reorders the in-memory LRU without rewriting storage.
+  state.nativePortMessage({ action: "wblock:siteDisabledChanged" });
+  await state.onMessage({ type: "InitContentScript" }, topFrameSender(pageUrl));
+  await sleep(1100);
+  check(`[${label}] unchanged LRU-touch top-frame revalidation performs 0 config cache writes`, countCacheWrites() === 0);
+
+  // Actual value change on top-frame revalidation triggers exactly 1 persist write.
+  currentCss = ["#updated-ad"];
+  state.nativePortMessage({ action: "wblock:siteDisabledChanged" });
+  await state.onMessage({ type: "InitContentScript" }, topFrameSender(pageUrl));
+  await sleep(1100);
+  check(`[${label}] changed top-frame config triggers 1 config cache write with updated value`,
+    countCacheWrites() === 1
+      && state.storage[CACHE_KEY]?.entries?.some(([key, cfg]) => key === `${pageUrl}#` && cfg.css[0] === "#updated-ad"));
+}));
 
 if (failures > 0) {
   console.error(`\n${failures} check(s) failed`);

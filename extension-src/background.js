@@ -123,9 +123,31 @@
   };
   const WARM_PROCEDURAL_PREFIX = 'wblock-procedural-';
   const WARM_PROCEDURAL_LIMIT = 32;
+  // Cached capability tier for registerContentScripts option support:
+  // null = unknown, 2 = matchAboutBlank + matchOriginAsFallback, 1 = matchAboutBlank, 0 = base spec.
+  const WARM_PROCEDURAL_OPTION_TIERS = [
+    {},
+    { matchAboutBlank: true },
+    { matchAboutBlank: true, matchOriginAsFallback: true }
+  ];
   const warmProceduralOrigins = new Set();
   let warmProceduralHydrated = false;
+  let warmProceduralOptionTier = null;
   let warmProceduralSync = Promise.resolve();
+  const registerWarmProceduralScript = async spec => {
+    const startTier = warmProceduralOptionTier ?? WARM_PROCEDURAL_OPTION_TIERS.length - 1;
+    let lastError;
+    for (let tier = startTier; tier >= 0; tier -= 1) {
+      try {
+        await browser.scripting.registerContentScripts([{ ...spec, ...WARM_PROCEDURAL_OPTION_TIERS[tier] }]);
+        warmProceduralOptionTier = tier;
+        return;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError;
+  };
   const hydrateWarmProceduralOrigins = async () => {
     if (warmProceduralHydrated) return;
     if (typeof browser.scripting?.getRegisteredContentScripts === 'function') {
@@ -170,15 +192,7 @@
         allFrames: true,
         persistAcrossSessions: false
       };
-      try {
-        await browser.scripting.registerContentScripts([{ ...spec, matchAboutBlank: true, matchOriginAsFallback: true }]);
-      } catch (_) {
-        try {
-          await browser.scripting.registerContentScripts([{ ...spec, matchAboutBlank: true }]);
-        } catch (_) {
-          await browser.scripting.registerContentScripts([spec]);
-        }
-      }
+      await registerWarmProceduralScript(spec);
       warmProceduralOrigins.delete(id);
       warmProceduralOrigins.add(id);
       while (warmProceduralOrigins.size > WARM_PROCEDURAL_LIMIT) {
@@ -284,25 +298,34 @@
       ? ubo.filter(([name]) => typeof name === 'string' && name && !name.startsWith('trusted-'))
       : [];
     if (isTopFrame && url) syncWarmScriptlets(url, warmCalls);
-    const pending = adguard.map(async call => {
-      const [result] = await runAdguardCalls(target, [call]);
-      return result ? [] : [call];
-    });
+    const pending = [];
+    if (adguard.length > 0) {
+      pending.push(
+        runAdguardCalls(target, adguard).then(results =>
+          adguard.filter((_, index) => !results[index])
+        )
+      );
+    }
     if (ubo.length > 0) {
-      const warm = isTopFrame
-        ? (warmCalls.length > 0 ? { exp: Date.now() + WARM_SCRIPTLET_LEASE_MS, calls: warmCalls } : null)
-        : undefined;
-      const queued = await executeInFrame({ target, world: 'MAIN', injectImmediately: true, func: queueScriptletCalls, args: warm === undefined ? [ubo] : [ubo, warm] });
-      if (!queued) pending.push(ubo);
-      else {
+      pending.push((async () => {
+        const warm = isTopFrame
+          ? (warmCalls.length > 0 ? { exp: Date.now() + WARM_SCRIPTLET_LEASE_MS, calls: warmCalls } : null)
+          : undefined;
+        const queued = await executeInFrame({ target, world: 'MAIN', injectImmediately: true, func: queueScriptletCalls, args: warm === undefined ? [ubo] : [ubo, warm] });
+        if (!queued) return ubo;
         const names = Array.isArray(queued.result)
           ? queued.result
           : [...new Set(ubo.map(([name]) => name))];
-        for (const name of names) {
-          const result = await executeInFrame({ target, world: 'MAIN', injectImmediately: true, files: [`scriptlets/${name}.js`] });
-          pending.push(result ? [] : ubo.filter(call => call[0] === name));
+        if (names.length === 0) return [];
+        const results = await Promise.all(
+          names.map(name => executeInFrame({ target, world: 'MAIN', injectImmediately: true, files: [`scriptlets/${name}.js`] }))
+        );
+        const failedNames = new Set();
+        for (let i = 0; i < names.length; i += 1) {
+          if (!results[i]) failedNames.add(names[i]);
         }
-      }
+        return failedNames.size > 0 ? ubo.filter(call => failedNames.has(call[0])) : [];
+      })());
     }
     return (await Promise.all(pending)).flat();
   };
@@ -381,30 +404,44 @@
     }
     return { state: "applied" };
   };
-  const applyProcedural = async (target, procedural) => {
-    const isolatedProcedural = procedural.filter(rule => !/"type"\s*:\s*"matches-(?:prop|property)"/.test(rule));
-    const mainProcedural = procedural.filter(rule => /"type"\s*:\s*"matches-(?:prop|property)"/.test(rule));
+  const PROCEDURAL_MAIN_WORLD_PATTERN = /"type"\s*:\s*"matches-(?:prop|property)"/;
+  const partitionProcedural = procedural => {
+    const isolated = [];
+    const main = [];
+    for (const rule of procedural) {
+      if (PROCEDURAL_MAIN_WORLD_PATTERN.test(rule)) main.push(rule);
+      else isolated.push(rule);
+    }
+    return { isolated, main };
+  };
+  // Applies immediately when procedural.js is already loaded, or queues filters
+  // for procedural.js to consume on load in a single executeInFrame hop.
+  // Runs as an injected function, so it must not close over anything.
+  const applyOrQueueProcedural = filters => {
+    const pendingKey = Symbol.for('wbe.pendingProcedural');
+    if (typeof globalThis.wbeProcedural?.apply === 'function') {
+      delete globalThis[pendingKey];
+      try {
+        globalThis.wbeProcedural.apply(filters);
+      } catch (_) {}
+      return true;
+    }
+    globalThis[pendingKey] = filters;
+    return false;
+  };
+  const applyProcedural = async (target, procedural, partitioned = null) => {
+    const { isolated: isolatedProcedural, main: mainProcedural } = partitioned || partitionProcedural(procedural);
     const jobs = [];
     for (const [world, filters] of [['ISOLATED', isolatedProcedural], ['MAIN', mainProcedural]]) {
       if (!filters.length) continue;
       jobs.push((async () => {
-        const applied = await executeInFrame({ target, world, func: filters => {
-          if (!globalThis.wbeProcedural) return false;
-          try {
-            globalThis.wbeProcedural.apply(filters);
-          } catch (_) {}
-          return true;
-        }, args: [filters] });
-        if (applied?.result) return true;
+        const applied = await executeInFrame({ target, world, injectImmediately: true, func: applyOrQueueProcedural, args: [filters] });
+        if (!applied) return false;
+        if (applied.result === true) return true;
         const loaded = await executeInFrame({ target, world, files: ['procedural.js'], injectImmediately: true });
         if (!loaded) return false;
-        const done = await executeInFrame({ target, world, func: filters => {
-          if (!globalThis.wbeProcedural) return false;
-          try {
-            globalThis.wbeProcedural.apply(filters);
-          } catch (_) {}
-          return true;
-        }, args: [filters] });
+        if (loaded.result === true) return true;
+        const done = await executeInFrame({ target, world, injectImmediately: true, func: applyOrQueueProcedural, args: [filters] });
         return done?.result === true;
       })());
     }
@@ -414,10 +451,10 @@
   const applyConfiguration = (tabId, frameId, configuration, url) => {
     const target = { tabId, frameIds: [frameId] };
     const procedural = configuration.procedural || [];
-    const isolatedProcedural = procedural.filter(rule => !/"type"\s*:\s*"matches-(?:prop|property)"/.test(rule));
-    if (frameId === 0 && url) syncWarmProcedural(url, isolatedProcedural);
+    const partitionedProcedural = procedural.length > 0 ? partitionProcedural(procedural) : { isolated: [], main: [] };
+    if (frameId === 0 && url) syncWarmProcedural(url, partitionedProcedural.isolated);
     const pending = [runScriptlets(target, configuration.scriptlets || [], url), insertFrameStyles(target, configuration)];
-    if (procedural.length > 0) pending.push(applyProcedural(target, procedural));
+    if (procedural.length > 0) pending.push(applyProcedural(target, procedural, partitionedProcedural));
     return Promise.allSettled(pending).then(results => {
       for (const result of results) {
         if (result.status === 'rejected' && !isSkippedTarget(result.reason)) {
@@ -450,6 +487,7 @@
    * engineTimestamp check drops them as soon as the native host reports a
    * newer engine.
    */
+  const NATIVE_WARMUP_URL = "https://warmup.wblock.invalid/";
   const PERSISTED_CONFIG_CACHE_KEY = "wblockConfigCacheV2";
   const PERSISTED_CONFIG_CACHE_SCHEMA_VERSION = 2;
   // Keys written by 3.2.3 builds that nothing reads anymore.
@@ -457,14 +495,36 @@
   const PERSISTED_CONFIG_CACHE_LIMIT = 40;
   const PERSIST_CONFIG_CACHE_DELAY_MS = 1000;
   let persistConfigCacheTimer = null;
+  let configCacheDirty = false;
+  let persistedEngineTimestamp = null;
+  const persistedTopFrameKeys = new Set();
+  const sameConfigurationValue = (a, b) => {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) {
+        if (!sameConfigurationValue(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (const k of keysA) {
+      if (!Object.hasOwn(b, k) || !sameConfigurationValue(a[k], b[k])) return false;
+    }
+    return true;
+  };
   const persistConfigCache = () => {
-    if (persistConfigCacheTimer !== null) {
+    if (!configCacheDirty || persistConfigCacheTimer !== null) {
       return;
     }
     const generation = configurationGeneration;
     persistConfigCacheTimer = setTimeout(async () => {
       persistConfigCacheTimer = null;
-      if (generation !== configurationGeneration) return;
+      if (generation !== configurationGeneration || !configCacheDirty) return;
+      configCacheDirty = false;
       try {
         const entries = [];
         for (const [key, configuration] of cache) {
@@ -473,19 +533,35 @@
             entries.push([key, configuration]);
           }
         }
+        const persistedSlice = entries.slice(-PERSISTED_CONFIG_CACHE_LIMIT);
+        const snapshotTimestamp = engineTimestamp;
         await browser.storage.local.set({
           [PERSISTED_CONFIG_CACHE_KEY]: {
             schemaVersion: PERSISTED_CONFIG_CACHE_SCHEMA_VERSION,
-            engineTimestamp,
-            entries: entries.slice(-PERSISTED_CONFIG_CACHE_LIMIT)
+            engineTimestamp: snapshotTimestamp,
+            entries: persistedSlice
           }
         });
+        if (generation === configurationGeneration) {
+          persistedEngineTimestamp = snapshotTimestamp;
+          persistedTopFrameKeys.clear();
+          for (const [key] of persistedSlice) {
+            persistedTopFrameKeys.add(key);
+          }
+          if (configCacheDirty) persistConfigCache();
+        }
       } catch (error) {
+        if (generation === configurationGeneration) {
+          configCacheDirty = true;
+        }
         console.warn("[wBlock] Failed to persist config cache:", error);
       }
     }, PERSIST_CONFIG_CACHE_DELAY_MS);
   };
   const clearPersistedConfigCache = () => {
+    configCacheDirty = false;
+    persistedEngineTimestamp = null;
+    persistedTopFrameKeys.clear();
     if (persistConfigCacheTimer !== null) {
       clearTimeout(persistConfigCacheTimer);
       persistConfigCacheTimer = null;
@@ -517,9 +593,12 @@
         return;
       }
       engineTimestamp = persisted.engineTimestamp;
+      persistedEngineTimestamp = persisted.engineTimestamp;
+      persistedTopFrameKeys.clear();
       for (const entry of persisted.entries.slice(-PERSISTED_CONFIG_CACHE_LIMIT)) {
         if (Array.isArray(entry) && typeof entry[0] === "string" && entry[1] && typeof entry[1] === "object") {
           cache.set(entry[0], entry[1]);
+          if (entry[0].endsWith("#")) persistedTopFrameKeys.add(entry[0]);
         }
       }
     } catch (error) {
@@ -723,7 +802,7 @@
    */
   const cacheKey = (url, topUrl) => `${url}#${topUrl ?? ''}`;
   // Native lookup also refreshes the bounded configuration cache.
-  const requestConfiguration = async (request, url, topUrl) => {
+  const requestConfiguration = async (request, url, topUrl, options = {}) => {
     const generation = configurationGeneration;
     const epoch = nativeStateEpoch;
     // Prepare the request payload.
@@ -752,6 +831,9 @@
     }
     // Inert responses must not replace a usable configuration in the cache.
     const configuration = message.payload;
+    if (options.cache === false || (typeof url === "string" && url.startsWith("wbe-popup-"))) {
+      return configuration;
+    }
     const key = cacheKey(url, topUrl);
     if (configuration.disabled === true || configuration.paused === true) {
       // Pause and site state must not populate the persistent rule cache or
@@ -776,13 +858,25 @@
     if (currentTimestamp > 0 && incomingTimestamp > 0 && incomingTimestamp < currentTimestamp) {
       return configuration;
     }
+    let engineChanged = false;
     if (incomingTimestamp > currentTimestamp || (currentTimestamp === 0 && configuration.engineTimestamp !== engineTimestamp)) {
       cache.clear();
       forgetRecentNativeState();
       void clearWarmScriptlets();
       void clearWarmProcedural();
       engineTimestamp = configuration.engineTimestamp;
+      persistedTopFrameKeys.clear();
+      engineChanged = persistedEngineTimestamp !== engineTimestamp;
     }
+    if (url === NATIVE_WARMUP_URL) {
+      if (engineChanged && persistedEngineTimestamp !== null) {
+        configCacheDirty = true;
+        persistConfigCache();
+      }
+      return configuration;
+    }
+    const isTopFrameKey = key.endsWith("#");
+    const previous = isTopFrameKey ? cache.get(key) : undefined;
     if (fresh) configValidatedAt.set(key, Date.now());
     // Save the new message in the cache for the given URL. Delete the key
     // first so Map insertion order doubles as LRU order for the persisted
@@ -794,7 +888,13 @@
       cache.delete(evicted);
       configValidatedAt.delete(evicted);
     }
-    persistConfigCache();
+    if ((engineChanged && persistedEngineTimestamp !== null)
+      || (isTopFrameKey && (persistedEngineTimestamp !== engineTimestamp
+        || !persistedTopFrameKeys.has(key)
+        || !sameConfigurationValue(previous, configuration)))) {
+      configCacheDirty = true;
+      persistConfigCache();
+    }
     return configuration;
   };
   // Safari lacks onCreatedNavigationTarget. As in uBO, a newly created tab
@@ -804,12 +904,17 @@
   const POPUP_CANDIDATE_MS = 10000;
   const checkPopup = async (tabId, target) => {
     const candidate = popupCandidates.get(tabId);
-    if (!candidate || !/^(?:https?|blob|data):/i.test(target || '') || Date.now() > candidate.expires) return;
+    if (!candidate) return;
+    if (Date.now() > candidate.expires) {
+      popupCandidates.delete(tabId);
+      return;
+    }
+    if (!/^(?:https?|blob|data):/i.test(target || '')) return;
     try {
       const opener = await candidate.opener;
       if (!opener) return;
       // An internal lookup URI retains the opener host for native pause/site checks.
-      const configuration = await requestConfiguration({}, 'wbe-popup-' + opener.source + '#' + target.split('#')[0], undefined);
+      const configuration = await requestConfiguration({}, 'wbe-popup-' + opener.source + '#' + target.split('#')[0], undefined, { cache: false });
       if (configuration.disabled || configuration.paused || !configuration.popup_blocked) return;
       const current = await browser.tabs.get(tabId);
       // A lookup that lost a navigation race must never close the new page;
@@ -823,14 +928,26 @@
     }
   };
   browser.tabs.onCreated?.addListener(tab => {
+    if (!tab || !Number.isInteger(tab.id) || tab.openerTabId === null) return;
+    const candidate = { opener: null, expires: Date.now() + POPUP_CANDIDATE_MS };
     // Safari leaves openerTabId off the created event; tabs.get reports it.
     // The opener page is read now, before it can navigate away.
-    const opener = browser.tabs.get(tab.id).then(async current => {
-      if (!Number.isInteger(current.openerTabId)) return null;
-      const { url } = await browser.tabs.get(current.openerTabId);
-      return /^https?:/i.test(url || '') ? { id: current.openerTabId, source: url.split('#')[0] } : null;
-    }).catch(() => null);
-    popupCandidates.set(tab.id, { opener, expires: Date.now() + POPUP_CANDIDATE_MS });
+    candidate.opener = (async () => {
+      try {
+        const openerTabId = Number.isInteger(tab.openerTabId)
+          ? tab.openerTabId
+          : (await browser.tabs.get(tab.id))?.openerTabId;
+        if (!Number.isInteger(openerTabId)) return null;
+        const { url } = (await browser.tabs.get(openerTabId)) || {};
+        return /^https?:/i.test(url || '') ? { id: openerTabId, source: url.split('#')[0] } : null;
+      } catch {
+        return null;
+      }
+    })().then(opener => {
+      if (!opener && popupCandidates.get(tab.id) === candidate) popupCandidates.delete(tab.id);
+      return opener;
+    });
+    popupCandidates.set(tab.id, candidate);
     if (popupCandidates.size > 128) popupCandidates.delete(popupCandidates.keys().next().value);
     void checkPopup(tab.id, tab.url);
   });
@@ -2316,7 +2433,7 @@
         }
       }
     } else {
-      const isolatedProcedural = (configuration.procedural || []).filter(rule => !/"type"\s*:\s*"matches-(?:prop|property)"/.test(rule));
+      const isolatedProcedural = (configuration.procedural || []).filter(rule => !PROCEDURAL_MAIN_WORLD_PATTERN.test(rule));
       if (applies && url && isolatedProcedural.length > 0) {
         syncWarmProcedural(url, isolatedProcedural);
       }
@@ -3389,6 +3506,7 @@
     pendingZapperHosts.clear();
     warmProceduralOrigins.clear();
     warmProceduralHydrated = false;
+    warmProceduralOptionTier = null;
     verifiedDNRInstall = null;
     scheduleInstallRemoveParamDNRRules(true);
     syncGlobalPrivacyControl();
@@ -3436,16 +3554,11 @@
    * the first real page request needs it. Runs after hydration so a fresh
    * native engineTimestamp can validate (or drop) the restored cache.
    */
-  const NATIVE_WARMUP_URL = "https://warmup.wblock.invalid/";
   const warmUpNativeHost = async () => {
     try {
       await requestConfigurationCoalesced({}, NATIVE_WARMUP_URL, undefined);
     } catch (error) {
       console.warn("[wBlock] Native host warm-up failed:", error);
-    } finally {
-      const key = cacheKey(NATIVE_WARMUP_URL, undefined);
-      cache.delete(key);
-      configValidatedAt.delete(key);
     }
   };
   configCacheHydration.then(warmUpNativeHost);

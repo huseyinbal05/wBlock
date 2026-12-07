@@ -11,6 +11,18 @@
 (() => {
   'use strict';
 
+  const PENDING_PROCEDURAL_KEY = Symbol.for('wbe.pendingProcedural');
+  const drainPendingProcedural = api => {
+    const pending = globalThis[PENDING_PROCEDURAL_KEY];
+    if (!Array.isArray(pending)) return null;
+    delete globalThis[PENDING_PROCEDURAL_KEY];
+    try {
+      api.apply(pending);
+    } catch (_) {}
+    return true;
+  };
+  if (typeof globalThis.wbeProcedural?.apply === 'function') return drainPendingProcedural(globalThis.wbeProcedural);
+
   const DEFAULT_STYLE = 'display: none !important';
   const PSEUDO_ELEMENT = /::?(?:before|after|marker|placeholder|selection|first-line|first-letter|backdrop|file-selector-button)$/i;
   const BAD_STYLE = /image-set\(|url\(|expression|\\|\/\s*\/|\/\*|[{}<>]/i;
@@ -685,5 +697,5 @@
   };
 
   globalThis.wbeProcedural = { apply };
-  return null;
+  return drainPendingProcedural(globalThis.wbeProcedural);
 })();

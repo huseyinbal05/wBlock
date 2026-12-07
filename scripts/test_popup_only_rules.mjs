@@ -9,16 +9,18 @@ const listeners = {};
 const tabs = new Map([[1, { id: 1, url: 'https://example.com/page#section' }]]);
 const removed = [];
 const requests = [];
+const tabGetCalls = [];
 let response = { popup_blocked: true };
 let beforeResponse = () => {};
 const event = name => ({ addListener(fn) { listeners[name] = fn; } });
-vm.runInNewContext(source.slice(start, end), {
+const context = vm.createContext({
   browser: { tabs: {
-    get: async id => tabs.get(id), remove: async id => removed.push(id),
+    get: async id => { tabGetCalls.push(id); return tabs.get(id); }, remove: async id => removed.push(id),
     onCreated: event('created'), onUpdated: event('updated'), onRemoved: event('removed'),
   } },
   requestConfiguration: async (_request, url) => { requests.push(url); beforeResponse(); return response; },
 });
+vm.runInContext(`${source.slice(start, end)}\nglobalThis.__popupCandidates = popupCandidates;`, context);
 const flush = () => new Promise(resolve => setImmediate(resolve));
 // Safari's created event omits openerTabId; tabs.get reports it.
 async function create(id, url, openerTabId) {
@@ -26,6 +28,13 @@ async function create(id, url, openerTabId) {
 }
 await create(2, 'https://ads.test/', undefined);
 assert.deepEqual(removed, [], 'ordinary navigation has no opener and is untouched');
+assert.equal(context.__popupCandidates.has(2), false, 'tab with no openerTabId is dropped from popupCandidates');
+const getsBeforeExplicitNull = tabGetCalls.length;
+tabs.set(20, { id: 20, url: 'https://ads.test/', openerTabId: null });
+listeners.created({ id: 20, url: 'https://ads.test/', openerTabId: null });
+await flush();
+assert.equal(context.__popupCandidates.has(20), false, 'tab with explicit null openerTabId is skipped');
+assert.equal(tabGetCalls.length, getsBeforeExplicitNull, 'explicit null openerTabId skips tabs.get');
 await create(3, 'about:blank', 1);
 assert.deepEqual(removed, [], 'blank popup waits for its target');
 tabs.get(3).url = 'https://ads.test/';
@@ -76,3 +85,11 @@ for (const [id, url] of [[9, 'blob:https://hqq.tv/1'], [10, 'data:text/html,<p>a
 }
 assert.deepEqual(removed, [3, 6, 7, 8, 9, 10], 'blob: and data: popups are closed');
 console.log('PASS blob: and data: popups are tested');
+// When onCreated already includes openerTabId, skip the redundant tabs.get(tab.id) call.
+const getsBeforeKnownOpener = tabGetCalls.length;
+tabs.set(11, { id: 11, url: 'https://ads.test/', openerTabId: 1 });
+listeners.created({ id: 11, url: 'https://ads.test/', openerTabId: 1 });
+await flush();
+assert.deepEqual(removed, [3, 6, 7, 8, 9, 10, 11], 'known openerTabId popup is closed');
+assert.deepEqual(tabGetCalls.slice(getsBeforeKnownOpener), [1, 11], 'known openerTabId skips initial tabs.get(tab.id)');
+console.log('PASS null-opener tabs are dropped and known openerTabId skips extra lookup');

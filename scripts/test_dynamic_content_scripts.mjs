@@ -27,11 +27,13 @@ function loadBackgroundHarness({
   initialRegisteredScripts = [],
   rejectHostMatches = false,
   rejectMatchOriginAsFallback = false,
+  rejectMatchAboutBlank = false,
   nativeHandler = null,
 } = {}) {
   let currentDynamicState = { ...dynamicState };
   let registeredScripts = initialRegisteredScripts.slice();
   let registerCalls = 0;
+  const registerSpecs = [];
   const storage = {};
   const executed = [];
   const sentTabMessages = [];
@@ -114,8 +116,12 @@ function loadBackgroundHarness({
         registerContentScripts: async scripts => {
           registerCalls += 1;
           for (const s of scripts) {
+            registerSpecs.push(s);
             if (rejectMatchOriginAsFallback && Object.hasOwn(s, "matchOriginAsFallback")) {
               throw new Error("matchOriginAsFallback unsupported");
+            }
+            if (rejectMatchAboutBlank && Object.hasOwn(s, "matchAboutBlank")) {
+              throw new Error("matchAboutBlank unsupported");
             }
             if (rejectHostMatches && s.id === "wblock-zapper" && !s.matches.includes("<all_urls>")) {
               throw new Error("invalid host pattern");
@@ -148,6 +154,7 @@ function loadBackgroundHarness({
     nativeMessages,
     getRegistered: () => registeredScripts.slice(),
     getRegisterCalls: () => registerCalls,
+    getRegisterSpecs: () => registerSpecs.slice(),
     setDynamicState: next => { currentDynamicState = { ...currentDynamicState, ...next }; },
     pushNativePort: msg => portOnMessage?.(msg),
     onMessage: (...args) => onMessage(...args),
@@ -318,7 +325,7 @@ for (const [label, bgPath] of [
         allFrames: true,
       }],
       nativeHandler: msg => {
-        if (msg.payload?.url === "https://proc.example/") {
+        if (msg.payload?.url === "https://proc.example/" || msg.payload?.url === "https://proc2.example/") {
           return { payload: { css: [], procedural: procFilters, scriptlets: [], engineTimestamp: 2, disabled: false, paused: false } };
         }
         return undefined;
@@ -340,10 +347,55 @@ for (const [label, bgPath] of [
     const procReg = h.getRegistered().find(s => s.id === "wblock-procedural-https-proc.example");
     check(`[${label}] registers per-origin procedural.js with matchAboutBlank even if matchOriginAsFallback throws`,
       !!procReg && procReg.js[0] === "procedural.js" && procReg.matchAboutBlank === true);
+    const callsBeforeSecondOrigin = h.getRegisterCalls();
+    const specsBeforeSecondOrigin = h.getRegisterSpecs().length;
+    await h.onMessage(
+      { type: "InitContentScript" },
+      { tab: { id: 6, url: "https://proc2.example/" }, frameId: 0, url: "https://proc2.example/" }
+    );
+    await flush();
+    const secondSpecs = h.getRegisterSpecs().slice(specsBeforeSecondOrigin);
+    check(`[${label}] syncWarmProcedural caches capability tier and skips re-probing matchOriginAsFallback`,
+      h.getRegisterCalls() === callsBeforeSecondOrigin + 1
+        && secondSpecs.length === 1
+        && secondSpecs[0].id === "wblock-procedural-https-proc2.example"
+        && secondSpecs[0].matchAboutBlank === true
+        && !Object.hasOwn(secondSpecs[0], "matchOriginAsFallback"));
     await h.onMessage({ action: "wblock:clearCache" }, { tab: { id: 5 }, frameId: 0 });
     await flush();
     check(`[${label}] clearCache unregisters warm procedural scripts`,
       !h.getRegistered().some(s => s.id.startsWith("wblock-procedural-")));
+
+    // Older Safari rejecting both matchOriginAsFallback and matchAboutBlank also caches base tier
+    const hLegacy = loadBackgroundHarness({
+      source: bgSource,
+      rejectMatchOriginAsFallback: true,
+      rejectMatchAboutBlank: true,
+      nativeHandler: msg => {
+        if (msg.payload?.url === "https://legacy1.example/" || msg.payload?.url === "https://legacy2.example/") {
+          return { payload: { css: [], procedural: procFilters, scriptlets: [], engineTimestamp: 2, disabled: false, paused: false } };
+        }
+        return undefined;
+      },
+    });
+    await flush();
+    await hLegacy.onMessage(
+      { type: "InitContentScript" },
+      { tab: { id: 7, url: "https://legacy1.example/" }, frameId: 0, url: "https://legacy1.example/" }
+    );
+    await flush();
+    const legacyCallsBeforeSecond = hLegacy.getRegisterCalls();
+    await hLegacy.onMessage(
+      { type: "InitContentScript" },
+      { tab: { id: 8, url: "https://legacy2.example/" }, frameId: 0, url: "https://legacy2.example/" }
+    );
+    await flush();
+    const legacy2Reg = hLegacy.getRegistered().find(s => s.id === "wblock-procedural-https-legacy2.example");
+    check(`[${label}] syncWarmProcedural caches base tier when matchAboutBlank also throws`,
+      !!legacy2Reg
+        && hLegacy.getRegisterCalls() === legacyCallsBeforeSecond + 1
+        && !Object.hasOwn(legacy2Reg, "matchAboutBlank")
+        && !Object.hasOwn(legacy2Reg, "matchOriginAsFallback"));
   }
 
   // 5. Safari <16.4 fallback (no registerContentScripts) + macOS context menu on-demand injection

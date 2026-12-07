@@ -570,6 +570,23 @@ describe('malformed input', () => {
     const { win } = setup('');
     assert.deepEqual(Object.keys(win.wbeProcedural), ['apply']);
   });
+
+  test('drains pending procedural filters queued before load and skips duplicate init', () => {
+    const dom = new JSDOM('<!doctype html><div id="a" class="ad"></div><div id="b"></div>', {
+      url: 'https://example.com/',
+      runScripts: 'outside-only',
+    });
+    const pendingKey = Symbol.for('wbe.pendingProcedural');
+    dom.window[pendingKey] = [filt([op('css-selector', '.ad')])];
+    const firstResult = dom.window.eval(SRC);
+    assert.equal(firstResult, true);
+    assert.equal(dom.window[pendingKey], undefined);
+    assert.equal(isHidden(dom.window, dom.window.document.getElementById('a')), true);
+    assert.equal(isHidden(dom.window, dom.window.document.getElementById('b')), false);
+    const apiRef = dom.window.wbeProcedural;
+    assert.equal(dom.window.eval(SRC), null);
+    assert.equal(dom.window.wbeProcedural, apiRef);
+  });
 });
 
 // Real lines from https://ublockorigin.github.io/uAssets/filters/filters.txt, converted by hand
