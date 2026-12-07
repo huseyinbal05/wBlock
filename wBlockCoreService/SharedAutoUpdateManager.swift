@@ -1059,13 +1059,14 @@ public actor SharedAutoUpdateManager {
         force: Bool,
         hasPendingRevision: Bool,
         lastChecked: Int64?,
-        expirySeconds: TimeInterval?,
+        expirySeconds: @autoclosure () -> TimeInterval?,
         intervalSeconds: TimeInterval,
         now: TimeInterval
     ) -> Bool {
         if force || hasPendingRevision { return true }
         guard let checkedAt = lastChecked, checkedAt > 0 else { return true }
-        guard let expires = expirySeconds else { return true }
+        if intervalSeconds > 0, now - TimeInterval(checkedAt) >= intervalSeconds { return true }
+        guard let expires = expirySeconds() else { return true }
         let effectiveExpiry = intervalSeconds > 0 ? min(expires, intervalSeconds) : expires
         return now - TimeInterval(checkedAt) >= effectiveExpiry
     }
@@ -2289,13 +2290,13 @@ public actor SharedAutoUpdateManager {
             if result.servedFallback {
                 await ProtobufDataManager.shared.setFilterValidators(uuid, etag: nil, lastModified: nil)
             }
-            let responseStatus = FilterUpdateResponseClassifier.classify(
+            let classification = FilterUpdateResponseClassifier.classifyWithNormalized(
                 statusCode: http.statusCode, responseData: data,
                 localData: self.localDataForComparison(filter: filter, containerURL: containerURL),
                 usedFallbackMirror: result.servedFallback,
                 localNormalizedDigest: FilterListNormalizedDigest.load(for: filter, containerURL: containerURL))
 
-            switch responseStatus {
+            switch classification.status {
             case .notModified:
                 return .noChange(uuid: uuid)
             case .unchangedContent:
@@ -2331,6 +2332,7 @@ public actor SharedAutoUpdateManager {
                 etag: responseEtag,
                 lastModified: responseLastModified,
                 urlSession: urlSession,
+                precomputedNormalized: classification.normalized,
                 onIncludeFetchError: { subURL, statusCode in
                     let statusStr = statusCode.map { "\($0)" } ?? "network error"
                     await self.appendSharedLog(
@@ -2338,7 +2340,7 @@ public actor SharedAutoUpdateManager {
                     )
                 }
             )
-            FilterListNormalizedDigest.record(body: data, for: filter, containerURL: containerURL)
+            FilterListNormalizedDigest.record(digest: processed.normalizedDigest, for: filter, containerURL: containerURL)
             if !processed.strippedDirectives.isEmpty {
                 appendSharedLog(
                     "Stripped unknown directives: filter=\(filter.name), directives=\(processed.strippedDirectives.joined(separator: ", "))"

@@ -87,18 +87,17 @@ public enum FilterDiffUpdater {
     public static func parseMetadata(from content: String) -> FilterDiffMetadata? {
         let head = String(content.prefix(1024))
 
-        let rawDiffPath = extractField("Diff-Path", from: head)
-        let rawDiffName = extractField("Diff-Name", from: head)
-        let rawDiffExpires = extractField("Diff-Expires", from: head)
-
-        guard let fullDiffPath = rawDiffPath, !fullDiffPath.isEmpty else {
+        guard let rawDiffPath = extractField(using: diffPathRegex, from: head), !rawDiffPath.isEmpty else {
             return nil
         }
         // uBO treats `%`-prefixed Diff-Path values as unresolved templates.
-        if fullDiffPath.hasPrefix("%") { return nil }
+        if rawDiffPath.hasPrefix("%") { return nil }
+
+        let rawDiffName = extractField(using: diffNameRegex, from: head)
+        let rawDiffExpires = extractField(using: diffExpiresRegex, from: head)
 
         // Split off `#diff-name` fragment.
-        var pathPart = fullDiffPath
+        var pathPart = rawDiffPath
         var nameFromFragment: String?
         if let hashRange = pathPart.range(of: "#") {
             let fragment = String(pathPart[hashRange.upperBound...]).trimmingCharacters(in: .whitespaces)
@@ -431,10 +430,11 @@ public enum FilterDiffUpdater {
         return RCSCommand(operation: operation, line: lineNumber, count: count)
     }
 
-    /// Extracts the first `! Field-Name:` / `# Field-Name:` header value from a
-    /// block of text, mirroring uBO's `extractMetadataFromList` regex
-    /// `^(?:! *|# +)Field(?: +|-)Name: *(.+)$` (case-insensitive).
-    private static func extractField(_ fieldName: String, from content: String) -> String? {
+    private static let diffPathRegex = makeFieldRegex("Diff-Path")
+    private static let diffNameRegex = makeFieldRegex("Diff-Name")
+    private static let diffExpiresRegex = makeFieldRegex("Diff-Expires")
+
+    private static func makeFieldRegex(_ fieldName: String) -> NSRegularExpression {
         // Allow `-`, single space, or multiple spaces between the hyphen-separated
         // words of the field name.
         let escapedPattern = fieldName
@@ -442,29 +442,32 @@ public enum FilterDiffUpdater {
             .map { NSRegularExpression.escapedPattern(for: String($0)) }
             .joined(separator: "(?: +|-)")
         let pattern = "^(?:!\\s*|#\\s+)" + escapedPattern + ":\\s*(.+?)\\s*$"
-
-        guard let regex = try? NSRegularExpression(
+        return try! NSRegularExpression(
             pattern: pattern,
             options: [.caseInsensitive, .anchorsMatchLines]
-        ) else {
-            return nil
-        }
+        )
+    }
 
-        let nsContent = content
-        let range = NSRange(location: 0, length: nsContent.utf16.count)
-        guard let match = regex.firstMatch(in: nsContent, range: range),
+    /// Extracts the first `! Field-Name:` / `# Field-Name:` header value from a
+    /// block of text, mirroring uBO's `extractMetadataFromList` regex
+    /// `^(?:! *|# +)Field(?: +|-)Name: *(.+)$` (case-insensitive).
+    private static func extractField(using regex: NSRegularExpression, from content: String) -> String? {
+        let range = NSRange(location: 0, length: content.utf16.count)
+        guard let match = regex.firstMatch(in: content, range: range),
               match.numberOfRanges > 1,
-              let valueRange = Range(match.range(at: 1), in: nsContent)
+              let valueRange = Range(match.range(at: 1), in: content)
         else {
             return nil
         }
-        let value = String(nsContent[valueRange])
+        let value = String(content[valueRange])
         return value.isEmpty ? nil : value
     }
 }
 
 /// Parses `! Diff-Expires:` (and `! Expires:`) durations into seconds.
 public enum FilterDiffExpiresParser {
+    private static let expiresRegex = try! NSRegularExpression(pattern: #"(?i)(\d+)\s*([wdhm]?)"#, options: [])
+
     /// Formats supported: `<n> week(s)`, `<n> day(s)`, `<n> hour(s)`,
     /// `<n> minute(s)`, or a bare `<n>` (treated as days, per ABP convention).
     /// Returns `0` when the value cannot be parsed.
@@ -473,8 +476,7 @@ public enum FilterDiffExpiresParser {
         guard !trimmed.isEmpty else { return 0 }
 
         let range = NSRange(location: 0, length: trimmed.utf16.count)
-        guard let regex = try? NSRegularExpression(pattern: #"(?i)(\d+)\s*([wdhm]?)"#, options: []),
-              let match = regex.firstMatch(in: trimmed, range: range),
+        guard let match = expiresRegex.firstMatch(in: trimmed, range: range),
               match.numberOfRanges > 2,
               let numberRange = Range(match.range(at: 1), in: trimmed),
               let number = Int(trimmed[numberRange]),

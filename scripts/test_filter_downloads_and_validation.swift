@@ -152,6 +152,53 @@ private actor FetchedIncludes {
     func record(_ url: URL) { urls.append(url.absoluteString) }
 }
 
+private final class ConcurrentIncludeProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var paths: [String] = []
+
+    static func recordedPaths() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return paths
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let path = url.path
+        Self.lock.lock()
+        Self.paths.append(path)
+        Self.lock.unlock()
+
+        let delay: TimeInterval = path.hasSuffix("slow.txt") ? 0.12 : 0.0
+        let status: Int
+        let body: String
+        if path.hasSuffix("missing-child.txt") {
+            status = 404
+            body = ""
+        } else if path.hasSuffix("parent-with-bad-child.txt") {
+            status = 200
+            body = "!#include missing-child.txt\n||partial.example^"
+        } else if path.hasSuffix("slow.txt") {
+            status = 200
+            body = "||slow-1.example^\n||slow-2.example^"
+        } else {
+            status = 200
+            body = "||fast.example^"
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+            self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            self.client?.urlProtocol(self, didLoad: Data(body.utf8))
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
 @main
 struct FilterDownloadsAndValidationSuite {
     static func main() async throws {
@@ -235,6 +282,9 @@ struct FilterDownloadsAndValidationSuite {
         expect(FilterDiffUpdater.parseMetadata(from: "! Diff-Path: %diffpath%#easylist") == nil, "template not delta-updatable")
         expect(FilterDiffUpdater.parseMetadata(from: "! Diff-Path: https://cdn.example/patches/2025.11.10.1.patch") == nil, "missing diffName")
         expectEqual(FilterDiffUpdater.parseMetadata(from: "! Diff-Path: https://cdn.example/patches/2025.11.10.1.patch\n! Diff-Name: fallback-name")?.diffName, "fallback-name", "Diff-Name fallback")
+        let spaceMeta = FilterDiffUpdater.parseMetadata(from: "# diff path: https://cdn.example/patches/2025.11.11.1.patch#hosts\n# diff expires: 2 hours\n")
+        expect(spaceMeta?.diffPath == "https://cdn.example/patches/2025.11.11.1.patch"
+               && spaceMeta?.diffName == "hosts" && spaceMeta?.diffExpiresSeconds == 7_200, "space-separated # diff path")
 
         let listURL = URL(string: "https://subscribe.example.com/lists/easylist.txt")!
         expectEqual(FilterDiffUpdater.resolvePatchURL(metadata: meta, listURL: listURL)?.absoluteString, "https://cdn.example/patches/2025.11.10.1.patch", "absolute patch URL")
@@ -409,6 +459,31 @@ struct FilterDownloadsAndValidationSuite {
             let leftovers = try FileManager.default.contentsOfDirectory(atPath: blockedDir.path).filter { $0.hasPrefix(".pending-filter-") && $0.hasSuffix(".txt") }
             expectEqual(leftovers, [], "staged file cleaned up")
         }
+
+        let expectedPreNorm = FilterListContentProcessing.normalizedContent(from: raw)
+        expectEqual(processed.normalizedDigest, FilterUpdateResponseClassifier.sha256Hex(Data(expectedPreNorm.utf8)),
+                    "preprocessed list normalizedDigest matches pre-expansion normalized SHA-256")
+
+        let ptRaw = "! Title: PassThrough\n! Version: 2026.09.09\n||passthrough.example^\n||second.example^\n"
+        let ptData = Data(ptRaw.utf8)
+        let ptFilter = FilterList(name: "PassThrough", url: URL(string: "https://example.com/passthrough.txt")!, category: .custom, isCustom: true)
+        let withoutPre = try await FilterDownloadProcessor.processAndPublish(
+            data: ptData, sourceURL: ptFilter.url, filter: ptFilter, containerURL: container, etag: "pt-1", lastModified: nil, urlSession: session)
+        expect(withoutPre.normalizedDigest == FilterUpdateResponseClassifier.sha256Hex(ptData)
+               && withoutPre.filter.sourceRuleCount == 2, "pass-through normalizedDigest & rawCount reuse")
+
+        let nilLocalCmp = FilterUpdateResponseClassifier.compareContent(remoteData: ptData, localData: nil)
+        expect(nilLocalCmp.differs && nilLocalCmp.normalized == nil, "nil localData skips normalization")
+        let updCmp = FilterUpdateResponseClassifier.compareContent(remoteData: ptData, localData: Data("||old.example^\n".utf8))
+        expect(updCmp.differs && updCmp.normalized != nil, "compareContent returns precomputedNormalized")
+        let preFilter = FilterList(name: "Precomputed", url: URL(string: "https://example.com/precomputed.txt")!, category: .custom, isCustom: true)
+        let withPre = try await FilterDownloadProcessor.processAndPublish(
+            data: ptData, sourceURL: preFilter.url, filter: preFilter, containerURL: container,
+            etag: "pt-1", lastModified: nil, urlSession: session, precomputedNormalized: updCmp.normalized)
+        expect(withPre.normalizedDigest == withoutPre.normalizedDigest
+               && withPre.filter.sourceRuleCount == withoutPre.filter.sourceRuleCount
+               && withPre.filter.rawSourceRuleCount == withoutPre.filter.rawSourceRuleCount
+               && withPre.strippedDirectives == withoutPre.strippedDirectives, "precomputedNormalized matches full path")
     }
 
     // MARK: - 4. FilterListFetchChain
@@ -582,6 +657,83 @@ struct FilterDownloadsAndValidationSuite {
         do { _ = try await FilterListFetchChain.fetch(session: session, primaryURL: primary, fallbackURLs: [fallback, third], retryDelay: 0, hedgedFallback: true, hedgeDelay: 0); fail("hedged oversized") }
         catch is FilterListTooLargeError { expect(!ChainProtocol.requests.contains { $0.url == third }, "hedged stops on oversized") }
         catch { fail("unexpected hedged error \(error)") }
+
+        // Lazy classify evaluation: 304 skips localData and digest; 200 with digest skips localData unless fallback
+        var readLocal304 = false, readDigest304 = false
+        expect(FilterUpdateResponseClassifier.classify(
+            statusCode: 304, responseData: nil,
+            localData: { readLocal304 = true; return nil }(),
+            localNormalizedDigest: { readDigest304 = true; return nil }()
+        ) == .notModified && !readLocal304 && !readDigest304, "304 skips localData and digest")
+
+        var readLocalDigestHit = false
+        let sampleRemote = Data("! Title: Sample\n||a.example^\n".utf8)
+        let sampleDigest = FilterUpdateResponseClassifier.sha256Hex(sampleRemote)
+        expect(FilterUpdateResponseClassifier.classify(
+            statusCode: 200, responseData: sampleRemote,
+            localData: { readLocalDigestHit = true; return Data("ignored".utf8) }(),
+            usedFallbackMirror: false, localNormalizedDigest: sampleDigest
+        ) == .unchangedContent && !readLocalDigestHit, "200 unchanged with digest skips localData")
+        expect(FilterUpdateResponseClassifier.classify(
+            statusCode: 200, responseData: sampleRemote + Data("||b.example^\n".utf8),
+            localData: { readLocalDigestHit = true; return Data("ignored".utf8) }(),
+            usedFallbackMirror: false, localNormalizedDigest: sampleDigest
+        ) == .updatedContent && !readLocalDigestHit, "200 updated with digest skips localData")
+
+        var readLocalFallback = false
+        expect(FilterUpdateResponseClassifier.classify(
+            statusCode: 200, responseData: Data("! Version: 2.4.98.98\n||a.com^".utf8),
+            localData: { readLocalFallback = true; return Data("! Version: 2.4.99.4\n||a.com^\n||b.com^".utf8) }(),
+            usedFallbackMirror: true, localNormalizedDigest: "deadbeef"
+        ) == .unchangedContent && readLocalFallback, "fallback mirror still reads localData for version guard")
+
+        // FilterPatchCache caches parsed blocks so multiple diffNames share one fetch & parse
+        do {
+            let sharedMulti = FilterPatchCache()
+            let baseA = dir.appendingPathComponent("baseA.txt"), baseB = dir.appendingPathComponent("baseB.txt")
+            try Data("! Diff-Path: ../patches/multi.patch#a\n||a.com^\n".utf8).write(to: baseA)
+            try Data("! Diff-Path: ../patches/multi.patch#b\n||x.com^\n".utf8).write(to: baseB)
+            let pA = "! Diff-Path: ../patches/multi.patch#a\n||a.com^\n||a2.com^\n"
+            let pB = "! Diff-Path: ../patches/multi.patch#b\n||x.com^\n||y.com^\n"
+            let shaA = Insecure.SHA1.hash(data: Data(pA.utf8)).map { String(format: "%02x", $0) }.joined()
+            let shaB = Insecure.SHA1.hash(data: Data(pB.utf8)).map { String(format: "%02x", $0) }.joined()
+            let multiBody = Data(("diff name:a lines:2 checksum:\(shaA.prefix(10))\na2 1\n||a2.com^\n"
+                + "diff name:b lines:2 checksum:\(shaB.prefix(10))\na2 1\n||y.com^\n").utf8)
+            reset([200], [multiBody])
+            let rA = try await deltaFetch("a.txt", baseA, sharedMulti), rB = try await deltaFetch("b.txt", baseB, sharedMulti)
+            expect(String(decoding: rA.data, as: UTF8.self) == pA && String(decoding: rB.data, as: UTF8.self) == pB
+                   && ChainProtocol.requests.count == 1, "multi-block patch shares one fetch & parse")
+        } catch { fail("multi-block patch threw \(error)") }
+
+        // >8 KB UTF-8 tail validation: invalid tail falls back; valid multi-byte UTF-8 tail succeeds on primary
+        do {
+            let validPrefix = (1...500).map { "||rule\($0).example^" }.joined(separator: "\n") + "\n"
+            expect(validPrefix.utf8.count > 8192, "prefix exceeds 8 KB sniff window")
+            var badTail = Data(validPrefix.utf8); badTail.append(contentsOf: [0xFF, 0xFE])
+            reset([200, 200, 200], [badTail, badTail, Data("||fallback-ok.example^\n".utf8)])
+            let rescued = try await fetch()
+            expect(rescued.servedFallback && String(decoding: rescued.data, as: UTF8.self) == "||fallback-ok.example^\n", "invalid UTF-8 tail rejected")
+
+            let validTail = Data((validPrefix + "! 日本語 😀 comment\n||tail.example^\n").utf8)
+            reset([200], [validTail])
+            let accepted = try await fetch()
+            expect(!accepted.servedFallback && accepted.data == validTail, "valid multi-byte UTF-8 tail accepted")
+        } catch { fail("UTF-8 tail test threw \(error)") }
+
+        // FilterListNormalizedDigest.record(digest:for:containerURL:) round-trips with load(for:containerURL:)
+        do {
+            let digestFilter = FilterList(name: "DigestTest", url: URL(string: "https://example.com/digest.txt")!, category: .ads)
+            try Data("||a.example^\n".utf8).write(to: dir.appendingPathComponent(ContentBlockerIncrementalCache.localFilename(for: digestFilter)))
+            FilterListNormalizedDigest.record(digest: "abc123def", for: digestFilter, containerURL: dir)
+            expectEqual(FilterListNormalizedDigest.load(for: digestFilter, containerURL: dir), "abc123def", "digest round-trip")
+        } catch { fail("digest round-trip threw \(error)") }
+
+        // isFilterDueForCheck evaluates expirySeconds lazily
+        var readExpiry = false
+        expect(SharedAutoUpdateManager.isFilterDueForCheck(force: true, hasPendingRevision: false, lastChecked: 100, expirySeconds: { readExpiry = true; return 3600 }(), intervalSeconds: 3600, now: 200) && !readExpiry, "forced skips expiry")
+        expect(SharedAutoUpdateManager.isFilterDueForCheck(force: false, hasPendingRevision: true, lastChecked: 100, expirySeconds: { readExpiry = true; return 3600 }(), intervalSeconds: 3600, now: 200) && !readExpiry, "pending skips expiry")
+        expect(SharedAutoUpdateManager.isFilterDueForCheck(force: false, hasPendingRevision: false, lastChecked: 0, expirySeconds: { readExpiry = true; return 3600 }(), intervalSeconds: 3600, now: 200) && !readExpiry, "never checked skips expiry")
+        expect(SharedAutoUpdateManager.isFilterDueForCheck(force: false, hasPendingRevision: false, lastChecked: 100, expirySeconds: { readExpiry = true; return 86_400 }(), intervalSeconds: 3600, now: 3700) && !readExpiry, "elapsed interval skips expiry")
     }
 
     // MARK: - 5. FilterListValidation & Subscription Links
@@ -889,5 +1041,44 @@ struct FilterDownloadsAndValidationSuite {
         }
         _ = await prep.preprocess(content: "!#include foo.txt\n!#include Foo.txt", listURL: listURL)
         expectEqual(await fetched.urls, ["https://example.com/filters/foo.txt"], "case-sensitive fetch & skip self")
+
+        // Stack-based ConditionalEvaluator edge cases
+        for (input, expected, label) in [
+            (["top", "!#if ext_ublock", "outer-true", "!#if env_firefox", "inner-false", "!#else", "inner-else", "!#endif", "!#else", "outer-else", "!#endif", "bottom"],
+             ["top", "outer-true", "inner-else", "bottom"], "nested !#if / !#else / !#endif"),
+            (["!#if true", "keep", "!#else", "drop1", "!#else", "drop2", "!#endif"], ["keep"], "duplicate !#else"),
+            (["!#else", "orphan-else", "!#endif", "after"], ["orphan-else", "after"], "orphaned directives"),
+            (["!#if false", "a", "!#if true", "b", "!#endif", "c"], ["a", "b", "c"], "unmatched outer !#if wrapping matched inner"),
+            (["!#if false", "a", "!#if true", "b"], ["a", "b"], "consecutive unmatched !#if"),
+        ] as [([String], [String], String)] {
+            expectEqual(ConditionalEvaluator.evaluate(lines: input), expected, label)
+        }
+
+        // Concurrent IncludeResolver: out-of-order completion preserves line order, dedups URLs,
+        // skips caching failed nested includes, and enforces line limits
+        let concConfig = URLSessionConfiguration.ephemeral; concConfig.protocolClasses = [ConcurrentIncludeProtocol.self]
+        let concSession = URLSession(configuration: concConfig); defer { concSession.invalidateAndCancel() }
+        let concErrors = FetchedIncludes()
+        let concPrep = FilterPreprocessor(urlSession: concSession, onFetchError: { url, _ in await concErrors.record(url) })
+        let concOut = await concPrep.preprocess(
+            content: ["||before.example^", "!#include slow.txt", "!#include fast.txt", "!#include fast.txt", "||after.example^"].joined(separator: "\n"),
+            listURL: listURL
+        )
+        expectEqual(concOut, ["||before.example^", "||slow-1.example^", "||slow-2.example^", "||fast.example^", "||fast.example^", "||after.example^"].joined(separator: "\n"), "concurrent order & dedup")
+        let recorded = ConcurrentIncludeProtocol.recordedPaths()
+        expect(recorded.count == 2 && Set(recorded) == ["/filters/slow.txt", "/filters/fast.txt"], "duplicate include URL fetched once: \(recorded)")
+        let concErrorURLsBeforeLimit = await concErrors.urls
+        expect(concErrorURLsBeforeLimit.isEmpty, "no unexpected concurrent include errors")
+
+        let nestedErrors = FetchedIncludes()
+        let nestedPrep = FilterPreprocessor(urlSession: concSession, onFetchError: { url, _ in await nestedErrors.record(url) })
+        _ = await nestedPrep.preprocess(content: "!#include parent-with-bad-child.txt\n!#include parent-with-bad-child.txt", listURL: listURL)
+        expectEqual(await nestedErrors.urls, ["https://example.com/filters/missing-child.txt", "https://example.com/filters/missing-child.txt"], "failed nested include not cached as clean")
+
+        let oversizedLines = Array(repeating: "||line.example^", count: IncludeResolver.maxExpandedLines + 1)
+        let limited = await IncludeResolver(urlSession: concSession, onFetchError: { url, _ in await concErrors.record(url) })
+            .expandIncludes(in: oversizedLines, baseURL: listURL.deletingLastPathComponent(), visited: [], depth: 0)
+        let concErrorURLsAfterLimit = await concErrors.urls
+        expect(limited.isEmpty && !concErrorURLsAfterLimit.isEmpty, "line limit exceeded aborts & reports")
     }
 }

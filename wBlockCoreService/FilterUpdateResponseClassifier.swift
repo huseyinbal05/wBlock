@@ -16,30 +16,65 @@ public enum FilterUpdateResponseStatus: Equatable {
     case unexpectedStatus(Int)
 }
 
+public struct NormalizedFilterContent: Sendable {
+    public let content: String
+    public let sha256Hex: String
+    public let strippedDirectives: [String]
+    public let hasDiffMetadata: Bool
+
+    public init(content: String, sha256Hex: String, strippedDirectives: [String], hasDiffMetadata: Bool) {
+        self.content = content
+        self.sha256Hex = sha256Hex
+        self.strippedDirectives = strippedDirectives
+        self.hasDiffMetadata = hasDiffMetadata
+    }
+}
+
 public enum FilterUpdateResponseClassifier {
-    /// `localData` is read only for a 200, so a 304 never loads the saved list.
-    /// See `contentDiffers` for `usedFallbackMirror` and `localNormalizedDigest`.
+    /// `localData` and `localNormalizedDigest` are read only when needed for a 200.
+    /// See `compareContent` for `usedFallbackMirror` and `localNormalizedDigest`.
     public static func classify(
         statusCode: Int,
         responseData: Data?,
         localData: @autoclosure () -> Data?,
         usedFallbackMirror: Bool = false,
-        localNormalizedDigest: String? = nil
+        localNormalizedDigest: @autoclosure () -> String? = nil
     ) -> FilterUpdateResponseStatus {
+        classifyWithNormalized(
+            statusCode: statusCode,
+            responseData: responseData,
+            localData: localData(),
+            usedFallbackMirror: usedFallbackMirror,
+            localNormalizedDigest: localNormalizedDigest()
+        ).status
+    }
+
+    /// Classifies the HTTP response and, when the content updated, returns the
+    /// normalized content + SHA-256 digest computed during comparison so downstream
+    /// processing does not decode, normalize, or hash the same body again.
+    public static func classifyWithNormalized(
+        statusCode: Int,
+        responseData: Data?,
+        localData: @autoclosure () -> Data?,
+        usedFallbackMirror: Bool = false,
+        localNormalizedDigest: @autoclosure () -> String? = nil
+    ) -> (status: FilterUpdateResponseStatus, normalized: NormalizedFilterContent?) {
         switch statusCode {
         case 304:
-            return .notModified
+            return (.notModified, nil)
         case 200:
             guard let responseData, looksLikeFilterListData(responseData) else {
-                return .invalidContent
+                return (.invalidContent, nil)
             }
-            return contentDiffers(
-                remoteData: responseData, localData: localData(),
-                usedFallbackMirror: usedFallbackMirror, localNormalizedDigest: localNormalizedDigest)
-                ? .updatedContent
-                : .unchangedContent
+            let comparison = compareContent(
+                remoteData: responseData,
+                localData: localData(),
+                usedFallbackMirror: usedFallbackMirror,
+                localNormalizedDigest: localNormalizedDigest()
+            )
+            return (comparison.differs ? .updatedContent : .unchangedContent, comparison.normalized)
         default:
-            return .unexpectedStatus(statusCode)
+            return (.unexpectedStatus(statusCode), nil)
         }
     }
 
@@ -82,24 +117,90 @@ public enum FilterUpdateResponseClassifier {
     /// given, it is compared instead of the saved bytes.
     public static func contentDiffers(
         remoteData: Data,
-        localData: Data?,
+        localData: @autoclosure () -> Data?,
         usedFallbackMirror: Bool = false,
         localNormalizedDigest: String? = nil
     ) -> Bool {
-        guard let localData else { return true }
-        guard remoteData != localData else { return false }
-        let remoteText = String(decoding: remoteData, as: UTF8.self)
-        if usedFallbackMirror,
-           let remoteVersion = numericVersion(remoteText),
-           let localVersion = numericVersion(String(decoding: localData.prefix(16_384), as: UTF8.self)),
-           UserScript.isVersionNewer(localVersion, than: remoteVersion) {
-            return false
+        compareContent(
+            remoteData: remoteData,
+            localData: localData(),
+            usedFallbackMirror: usedFallbackMirror,
+            localNormalizedDigest: localNormalizedDigest
+        ).differs
+    }
+
+    public static func compareContent(
+        remoteData: Data,
+        localData: @autoclosure () -> Data?,
+        usedFallbackMirror: Bool = false,
+        localNormalizedDigest: String? = nil
+    ) -> (differs: Bool, normalized: NormalizedFilterContent?) {
+        // When we have a stored digest of the normalized pre-expansion body and did not
+        // fall back to a potentially stale mirror, skip reading the full saved file from disk.
+        if localNormalizedDigest == nil || usedFallbackMirror {
+            guard let local = localData() else { return (true, nil) }
+            guard remoteData != local else { return (false, nil) }
+            let decoded = decodeRemoteText(remoteData)
+            if usedFallbackMirror,
+               let remoteVersion = numericVersion(decoded.text),
+               let localVersion = numericVersion(String(decoding: local.prefix(16_384), as: UTF8.self)),
+               UserScript.isVersionNewer(localVersion, than: remoteVersion) {
+                return (false, nil)
+            }
+            return finishComparison(
+                decoded: decoded,
+                local: local,
+                localNormalizedDigest: localNormalizedDigest
+            )
         }
-        let normalized = Data(FilterListContentProcessing.normalizedContent(from: remoteText).utf8)
+
+        return finishComparison(
+            decoded: decodeRemoteText(remoteData),
+            local: nil,
+            localNormalizedDigest: localNormalizedDigest
+        )
+    }
+
+    private static func decodeRemoteText(_ remoteData: Data) -> (text: String, isStrictUTF8: Bool) {
+        if let strict = String(data: remoteData, encoding: .utf8) {
+            return (strict, true)
+        }
+        return (String(decoding: remoteData, as: UTF8.self), false)
+    }
+
+    private static func finishComparison(
+        decoded: (text: String, isStrictUTF8: Bool),
+        local: Data?,
+        localNormalizedDigest: String?
+    ) -> (differs: Bool, normalized: NormalizedFilterContent?) {
+        var strippedDirectives: [String] = []
+        let content = FilterListContentProcessing.normalizedContent(from: decoded.text) {
+            if !strippedDirectives.contains($0) { strippedDirectives.append($0) }
+        }
+
+        let computedDigest: String?
         if let localNormalizedDigest {
-            return sha256Hex(normalized) != localNormalizedDigest
+            let digest = DigestSupport.sha256Hex(content)
+            guard digest != localNormalizedDigest else { return (false, nil) }
+            computedDigest = digest
+        } else if let local {
+            var normalizedCopy = content
+            guard !normalizedCopy.withUTF8({ local.elementsEqual($0) }) else { return (false, nil) }
+            computedDigest = nil
+        } else {
+            computedDigest = nil
         }
-        return normalized != localData
+
+        guard decoded.isStrictUTF8 else { return (true, nil) }
+        return (
+            true,
+            NormalizedFilterContent(
+                content: content,
+                sha256Hex: computedDigest ?? DigestSupport.sha256Hex(content),
+                strippedDirectives: strippedDirectives,
+                hasDiffMetadata: FilterDiffUpdater.parseMetadata(from: decoded.text) != nil
+            )
+        )
     }
 
     /// Only dotted numbers order reliably; some lists stamp a date instead.

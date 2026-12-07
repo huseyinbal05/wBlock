@@ -1277,9 +1277,12 @@ class AppFilterManager: ObservableObject {
         let needed = Set(FilterListLoader.adGuardHandoverCandidates(filterLists, pending: pending, catalogURLs: catalogURLs)
             .flatMap { FilterListLoader.listReplacements[$0.name] ?? [] })
         guard !needed.isEmpty else { return false }
-        for list in filterLists where !list.isCustom && needed.contains(list.name) && !loader.filterFileExists(list) {
-            _ = await filterUpdater.fetchAndProcessFilter(list)
-        }
+        let listsToFetch = filterLists.filter { !$0.isCustom && needed.contains($0.name) && !loader.filterFileExists($0) }
+        let updater = filterUpdater
+        let patches = FilterPatchCache()
+        await boundedConcurrentForEach(listsToFetch, operation: { list in
+            _ = await updater.fetchAndProcessFilter(list, patches: patches)
+        }, onResult: { _ in })
         let handover = FilterListLoader.handingOverReplacedAdGuardLists(
             filterLists, pending: pending, catalogURLs: catalogURLs, hasContent: loader.filterFileExists)
         if !handover.handedOver.isEmpty || !handover.removed.isEmpty {

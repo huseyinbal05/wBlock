@@ -17,8 +17,14 @@ public struct FilterListFetchResult: Sendable {
 /// One update run's uBO patch downloads. Every list in a uAssets release names
 /// the same patch file, so each file is fetched once per run, not once per list.
 public actor FilterPatchCache {
+    enum FetchedPatch: Sendable {
+        case httpStatus(Int)
+        case invalidUTF8
+        case parsed(blocks: [String: FilterDiffPatchBlock]?, byteCount: Int)
+    }
+
     private struct PatchDownload {
-        let task: Task<(Data, URLResponse), Error>
+        let task: Task<FetchedPatch, Error>
         /// Callers that joined the download and have not cancelled. The shared
         /// task is cancelled only when the last of them cancels.
         var waiters: Int
@@ -28,8 +34,8 @@ public actor FilterPatchCache {
 
     public init() {}
 
-    func download(_ url: URL, session: URLSession, timeout: TimeInterval) async throws -> (Data, URLResponse) {
-        let task: Task<(Data, URLResponse), Error>
+    func patch(for url: URL, session: URLSession, timeout: TimeInterval) async throws -> FetchedPatch {
+        let task: Task<FetchedPatch, Error>
         if let existing = downloads[url] {
             downloads[url]?.waiters += 1
             task = existing.task
@@ -39,7 +45,14 @@ public actor FilterPatchCache {
                 let (data, response) = try await FilterListFetchChain.loadBounded(
                     request, session: session, maxBytes: FilterListTooLargeError.maxBytes
                 )
-                return (data, response as URLResponse)
+                guard (200..<300).contains(response.statusCode) else {
+                    return .httpStatus(response.statusCode)
+                }
+                guard let patchText = String(data: data, encoding: .utf8) else {
+                    return .invalidUTF8
+                }
+                let blocks = FilterDiffUpdater.parsePatchFile(patchText)
+                return .parsed(blocks: blocks, byteCount: data.count)
             }
             downloads[url] = PatchDownload(task: task, waiters: 1)
         }
@@ -274,8 +287,61 @@ public enum FilterListFetchChain {
 
     /// A 200 whose body reads as a filter list. The only response a list fetch accepts as content.
     private static func isValidList(_ data: Data, _ response: HTTPURLResponse) -> Bool {
-        guard response.statusCode == 200, let content = String(data: data, encoding: .utf8) else { return false }
-        return FilterListContentValidator.appearsToBeFilterList(content)
+        guard response.statusCode == 200, !data.isEmpty else { return false }
+
+        // Only decode the header/first 100 lines needed by appearsToBeFilterList;
+        // validate the remaining bytes as UTF-8 without allocating a multi-MB String.
+        let prefixEnd: Int = data.withUnsafeBytes { raw in
+            guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            let count = raw.count
+            let minBytes = min(count, 8192)
+            var lineBreaks = 0
+            var index = 0
+
+            while index < count {
+                if lineBreaks >= 100 && index >= minBytes {
+                    while index < count && (bytes[index] & 0xC0) == 0x80 {
+                        index += 1
+                    }
+                    break
+                }
+                let byte = bytes[index]
+                if byte == 0x0D {
+                    lineBreaks += 1
+                    index += (index + 1 < count && bytes[index + 1] == 0x0A) ? 2 : 1
+                } else if byte >= 0x0A && byte <= 0x0C {
+                    lineBreaks += 1
+                    index += 1
+                } else if byte == 0xC2, index + 1 < count, bytes[index + 1] == 0x85 {
+                    lineBreaks += 1
+                    index += 2
+                } else if byte == 0xE2, index + 2 < count, bytes[index + 1] == 0x80,
+                          bytes[index + 2] == 0xA8 || bytes[index + 2] == 0xA9 {
+                    lineBreaks += 1
+                    index += 3
+                } else {
+                    index += 1
+                }
+            }
+            return index
+        }
+
+        guard let prefixText = String(data: data.prefix(prefixEnd), encoding: .utf8),
+              FilterListContentValidator.appearsToBeFilterList(prefixText)
+        else { return false }
+
+        if prefixEnd < data.count {
+            var decoder = UTF8()
+            var iterator = data[prefixEnd...].makeIterator()
+            while true {
+                switch decoder.decode(&iterator) {
+                case .scalarValue: continue
+                case .emptyInput: return true
+                case .error: return false
+                }
+            }
+        }
+        return true
     }
 
     /// Streams a response in chunks and aborts the transfer immediately if the
@@ -445,15 +511,12 @@ public enum FilterListFetchChain {
         }
         guard let patchURL = FilterDiffUpdater.resolvePatchURL(metadata: metadata, listURL: result.sourceURL)
         else { return result }
-        guard let (data, response) = try? await patches.download(patchURL, session: session, timeout: timeout),
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              let patchText = String(data: data, encoding: .utf8),
-              let block = FilterDiffUpdater.parsePatchFile(patchText)?[metadata.diffName],
+        guard case .parsed(let blocks, let patchBytes)? = try? await patches.patch(for: patchURL, session: session, timeout: timeout),
+              let block = blocks?[metadata.diffName],
               let baselineText = String(data: result.data, encoding: .utf8),
               case .success(let patchedText) = FilterDiffUpdater.applyBlock(block, to: baselineText)
         else { return result }
-        await log("caught up stale full fetch with \(patchText.utf8.count) byte patch from \(patchURL.absoluteString)")
+        await log("caught up stale full fetch with \(patchBytes) byte patch from \(patchURL.absoluteString)")
         let patchedResponse = HTTPURLResponse(
             url: result.sourceURL, statusCode: 200, httpVersion: nil, headerFields: nil)!
         return FilterListFetchResult(
@@ -486,40 +549,43 @@ public enum FilterListFetchChain {
         }
         guard let patchURL = FilterDiffUpdater.resolvePatchURL(metadata: metadata, listURL: listURL) else { return nil }
 
-        let patchText: String
+        let blocks: [String: FilterDiffPatchBlock]?
+        let patchBytes: Int
         do {
-            let (data, response) = try await patches.download(patchURL, session: session, timeout: timeout)
-            guard let http = response as? HTTPURLResponse else { return nil }
-            guard (200..<300).contains(http.statusCode) else {
+            switch try await patches.patch(for: patchURL, session: session, timeout: timeout) {
+            case .httpStatus(let statusCode):
                 // Within the validity window a 404 is "nopatch-yet"; non-404 errors
                 // (429/403/5xx) and expired windows fall back to a full fetch.
                 if shouldDeferMissingPatch(
-                    statusCode: http.statusCode,
+                    statusCode: statusCode,
                     hasAvailability: availability != nil,
                     diffExpiresSeconds: metadata.diffExpiresSeconds,
                     elapsedSinceAvailability: availability.map { now.timeIntervalSince($0) } ?? 0
                 ) {
-                    await log("no patch yet (status \(http.statusCode)); deferring")
+                    await log("no patch yet (status \(statusCode)); deferring")
                     return .some(nil)
                 }
-                await log("patch fetch returned status \(http.statusCode); falling back to full fetch")
+                await log("patch fetch returned status \(statusCode); falling back to full fetch")
                 return nil
+            case .invalidUTF8:
+                return nil
+            case .parsed(let parsedBlocks, let byteCount):
+                blocks = parsedBlocks
+                patchBytes = byteCount
             }
-            guard let text = String(data: data, encoding: .utf8) else { return nil }
-            patchText = text
         } catch {
             await log("patch fetch failed (\(error.localizedDescription)); falling back to full fetch")
             return nil
         }
 
-        guard let block = FilterDiffUpdater.parsePatchFile(patchText)?[metadata.diffName] else {
+        guard let block = blocks?[metadata.diffName] else {
             await log("patch at \(patchURL.absoluteString) has no usable block '\(metadata.diffName)'; falling back to full fetch")
             return nil
         }
         guard let baselineText = try? String(contentsOf: baselineURL, encoding: .utf8) else { return nil }
         switch FilterDiffUpdater.applyBlock(block, to: baselineText) {
         case .success(let patchedText):
-            await log("applied \(patchText.utf8.count) byte patch from \(patchURL.absoluteString)")
+            await log("applied \(patchBytes) byte patch from \(patchURL.absoluteString)")
             return .some(Data(patchedText.utf8))
         case .badPatch:
             await log("patch failed to apply (malformed); falling back to full fetch")
@@ -562,9 +628,14 @@ public enum FilterListNormalizedDigest {
 
     /// Call after the saved file holds `body`, so the identity names the bytes just written.
     public static func record(body: Data, for filter: FilterList, containerURL: URL) {
+        let digest = DigestSupport.sha256Hex(FilterListContentProcessing.normalizedContent(from: String(decoding: body, as: UTF8.self)))
+        record(digest: digest, for: filter, containerURL: containerURL)
+    }
+
+    /// Call after the saved file is written when the caller already computed the normalized SHA-256 digest.
+    public static func record(digest: String, for filter: FilterList, containerURL: URL) {
         let fileURL = savedFileURL(for: filter, containerURL: containerURL)
         guard let saved = identity(of: fileURL) else { return }
-        let digest = DigestSupport.sha256Hex(FilterListContentProcessing.normalizedContent(from: String(decoding: body, as: UTF8.self)))
         try? "\(digest)|\(saved)".write(to: sidecarURL(for: filter, containerURL: containerURL), atomically: true, encoding: .utf8)
     }
 

@@ -64,7 +64,8 @@ public enum DigestSupport {
     }
 
     public static func sha256Hex(_ string: String) -> String {
-        sha256Hex(Data(string.utf8))
+        var copy = string
+        return copy.withUTF8 { hex(SHA256.hash(data: UnsafeRawBufferPointer($0))) }
     }
 }
 

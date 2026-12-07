@@ -39,109 +39,195 @@ public enum ConditionalEvaluator {
         resolveConditions(lines)
     }
 
-    // MARK: - Block processor
+    static func evaluate(lines: [Substring]) -> [Substring] {
+        resolveConditions(lines)
+    }
 
-    private static func resolveConditions(_ lines: [String]) -> [String] {
-        var result: [String] = []
-        var i = 0
-
-        while i < lines.count {
-            let trimmed = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
-
-            if trimmed == "!#if" || trimmed.hasPrefix("!#if ") {
-                // Find the matching !#endif (respects nesting)
-                let endIndex = findBlockEnd(
-                    lines: lines,
-                    seeking: "!#endif",
-                    from: i + 1,
-                    to: lines.count
-                )
-
-                guard endIndex != -1 else {
-                    // Unmatched !#if — skip the directive, continue
-                    i += 1
+    /// Splits `text` on every `CharacterSet.newlines` scalar individually, matching
+    /// `components(separatedBy: .newlines)` (so `\r\n` yields an empty line between `\r` and `\n`).
+    static func splitLines(_ text: String) -> [Substring] {
+        var text = text
+        text.makeContiguousUTF8()
+        let utf8 = text.utf8
+        let result: [Substring]? = utf8.withContiguousStorageIfAvailable { bytes in
+            var lines: [Substring] = []
+            lines.reserveCapacity(max(16, bytes.count / 48))
+            var lineStartOffset = 0
+            var lineStartIndex = utf8.startIndex
+            var index = 0
+            while index < bytes.count {
+                let byte = bytes[index]
+                let width: Int
+                if byte >= 0x0A && byte <= 0x0D {
+                    width = 1
+                } else if byte == 0xC2, index + 1 < bytes.count, bytes[index + 1] == 0x85 {
+                    width = 2
+                } else if byte == 0xE2, index + 2 < bytes.count, bytes[index + 1] == 0x80,
+                          bytes[index + 2] == 0xA8 || bytes[index + 2] == 0xA9 {
+                    width = 3
+                } else {
+                    index += 1
                     continue
                 }
-
-                // Find a same-level !#else within this block (if any)
-                let elseIndex = findBlockEnd(
-                    lines: lines,
-                    seeking: "!#else",
-                    from: i + 1,
-                    to: endIndex
-                )
-
-                let conditionMet = evaluateCondition(trimmed)
-
-                if conditionMet {
-                    let trueSlice = Array(lines[(i + 1)..<(elseIndex == -1 ? endIndex : elseIndex)])
-                    result += resolveConditions(trueSlice)
-                } else if elseIndex != -1 {
-                    let falseSlice = Array(lines[(elseIndex + 1)..<endIndex])
-                    result += resolveConditions(falseSlice)
-                }
-                // Skip past the entire block (including the !#endif line)
-                i = endIndex + 1
-
-            } else if trimmed.hasPrefix("!#else") || trimmed.hasPrefix("!#endif") {
-                // Orphaned directive — skip silently
-                i += 1
-
-            } else {
-                // Non-directive line — preserve verbatim (never trim)
-                result.append(lines[i])
-                i += 1
+                let lineEndIndex = utf8.index(lineStartIndex, offsetBy: index - lineStartOffset)
+                lines.append(text[lineStartIndex..<lineEndIndex])
+                index += width
+                lineStartOffset = index
+                lineStartIndex = utf8.index(lineEndIndex, offsetBy: width)
             }
+            lines.append(text[lineStartIndex..<utf8.endIndex])
+            return lines
+        }
+        return result ?? text.components(separatedBy: .newlines).map { $0[...] }
+    }
+
+    // MARK: - Block processor
+
+    private enum Directive {
+        case ifExpr(Substring)
+        case elseDirective
+        case endif
+        case none
+    }
+
+    private struct Frame {
+        let startIndex: Int
+        let resultStartCount: Int
+        let parentActive: Bool
+        let conditionMet: Bool
+        var inElse: Bool
+    }
+
+    private static func resolveConditions<S: StringProtocol>(_ lines: [S]) -> [S] where S.SubSequence == Substring {
+        var result: [S] = []
+        result.reserveCapacity(lines.count)
+        var stack: [Frame] = []
+        var isActive = true
+
+        func process(from startIndex: Int, skipping unmatched: Set<Int>) {
+            isActive = true
+            for i in startIndex..<lines.count {
+                if !unmatched.isEmpty && unmatched.contains(i) { continue }
+
+                switch parseDirective(lines[i][...]) {
+                case .ifExpr(let expr):
+                    let met = isActive ? evaluateConditionExpression(expr) : false
+                    stack.append(Frame(
+                        startIndex: i,
+                        resultStartCount: result.count,
+                        parentActive: isActive,
+                        conditionMet: met,
+                        inElse: false
+                    ))
+                    isActive = isActive && met
+                case .elseDirective:
+                    if !stack.isEmpty && !stack[stack.count - 1].inElse {
+                        stack[stack.count - 1].inElse = true
+                        let top = stack[stack.count - 1]
+                        isActive = top.parentActive && !top.conditionMet
+                    }
+                case .endif:
+                    if !stack.isEmpty {
+                        stack.removeLast()
+                        isActive = stack.last.map { $0.parentActive && ($0.inElse ? !$0.conditionMet : $0.conditionMet) } ?? true
+                    }
+                case .none:
+                    if isActive {
+                        result.append(lines[i])
+                    }
+                }
+            }
+        }
+
+        process(from: 0, skipping: [])
+
+        // Any frames still on the stack at EOF are unmatched !#if directives.
+        // Replaying once from the earliest unmatched !#if while skipping those
+        // directive lines matches the recursive evaluator in O(N) total time.
+        if !stack.isEmpty {
+            let resumeFrom = stack[0].startIndex + 1
+            let resultStart = stack[0].resultStartCount
+            let unmatched = Set(stack.map(\.startIndex))
+            result.removeSubrange(resultStart...)
+            stack.removeAll(keepingCapacity: true)
+            process(from: resumeFrom, skipping: unmatched)
         }
 
         return result
     }
 
-    // MARK: - Nesting finder
+    /// Trims leading and trailing whitespace only when the first non-whitespace
+    /// byte satisfies `matchingFirstByte` (or is non-ASCII, falling back to
+    /// Foundation whitespace trimming). Returns `nil` with zero allocations otherwise.
+    static func trimmedDirectiveCandidate(
+        _ line: Substring,
+        matchingFirstByte: (UInt8) -> Bool
+    ) -> Substring? {
+        let utf8 = line.utf8
+        var start = utf8.startIndex
+        var end = utf8.endIndex
 
-    /// Finds the index of a matching directive (`!#else` or `!#endif`) at the same nesting
-    /// level as the `!#if` that preceded `start`. Returns `-1` if not found in `[start, end)`.
-    ///
-    /// Depth logic: increment on every `!#if`; decrement on every `!#endif` (regardless of
-    /// what target we're seeking). Return when `depth == 0` AND line matches `target`.
-    /// This correctly skips over nested `!#if...!#endif` pairs when searching for `!#else`.
-    private static func findBlockEnd(
-        lines: [String],
-        seeking target: String,
-        from start: Int,
-        to end: Int
-    ) -> Int {
-        var depth = 0
-
-        for i in start..<end {
-            let trimmed = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
-
-            if trimmed == "!#if" || trimmed.hasPrefix("!#if ") {
-                depth += 1
-            } else if trimmed.hasPrefix("!#endif") {
-                if depth == 0 {
-                    // This !#endif closes the block we were called from
-                    if target == "!#endif" { return i }
-                    // We were looking for !#else but found the closing !#endif — not found
-                    return -1
-                }
-                depth -= 1
-            } else if trimmed.hasPrefix(target) && depth == 0 {
-                return i
-            }
+        @inline(__always)
+        func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+            byte == 0x20 || byte == 0x09 || (byte >= 0x0A && byte <= 0x0D)
         }
 
-        return -1 // target not found
+        while start < end, isASCIIWhitespace(utf8[start]) {
+            utf8.formIndex(after: &start)
+        }
+        guard start < end else { return nil }
+
+        let first = utf8[start]
+        if first < 0x80 {
+            guard matchingFirstByte(first) else { return nil }
+            while end > start {
+                let prev = utf8.index(before: end)
+                if isASCIIWhitespace(utf8[prev]) {
+                    end = prev
+                } else {
+                    break
+                }
+            }
+            if utf8[utf8.index(before: end)] >= 0x80 {
+                return line[start..<end].trimmingCharacters(in: .whitespacesAndNewlines)[...]
+            }
+            return line[start..<end]
+        }
+
+        return line.trimmingCharacters(in: .whitespacesAndNewlines)[...]
+    }
+
+    /// Classifies a directive line with zero heap allocations on the common
+    /// non-directive path by checking the first non-whitespace UTF-8 byte.
+    private static func parseDirective(_ line: Substring) -> Directive {
+        guard let trimmed = trimmedDirectiveCandidate(line, matchingFirstByte: { $0 == 0x21 }) else {
+            return .none
+        }
+        guard trimmed.utf8.dropFirst().first == 0x23 else { return .none }
+        return classifyTrimmed(trimmed)
+    }
+
+    private static func classifyTrimmed(_ trimmed: Substring) -> Directive {
+        if trimmed == "!#if" {
+            return .ifExpr("")
+        }
+        if trimmed.hasPrefix("!#if ") {
+            return .ifExpr(trimmed.dropFirst(5))
+        }
+        if trimmed.hasPrefix("!#else") {
+            return .elseDirective
+        }
+        if trimmed.hasPrefix("!#endif") {
+            return .endif
+        }
+        return .none
     }
 
     // MARK: - Expression evaluator
 
-    /// Strips the `!#if ` prefix and delegates to `evaluateExpression(_:)`.
-    private static func evaluateCondition(_ ifLine: String) -> Bool {
-        let prefix = "!#if "
-        guard ifLine.hasPrefix(prefix) else { return false }
-        let expression = String(ifLine.dropFirst(prefix.count))
-            .trimmingCharacters(in: .whitespaces)
+    /// Evaluates the expression slice extracted after `!#if `.
+    private static func evaluateConditionExpression(_ rawExpr: Substring) -> Bool {
+        let expression = String(rawExpr).trimmingCharacters(in: .whitespaces)
         guard !expression.isEmpty else { return false }
         return evaluateExpression(expression)
     }

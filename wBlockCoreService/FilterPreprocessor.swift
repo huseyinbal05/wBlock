@@ -68,7 +68,7 @@ public actor FilterPreprocessor {
         if Self.canPassThroughUnchanged(content) { return content }
 
         // Step 1: Split into lines
-        let lines = content.components(separatedBy: .newlines)
+        let lines = ConditionalEvaluator.splitLines(content)
 
         // Step 2: Evaluate conditionals on parent content FIRST.
         // This eliminates !#include lines inside excluded !#if blocks before any network
@@ -99,7 +99,7 @@ public actor FilterPreprocessor {
     }
 
     /// A plain LF list within the expansion limits needs no line arrays.
-    private static func canPassThroughUnchanged(_ content: String) -> Bool {
+    static func canPassThroughUnchanged(_ content: String) -> Bool {
         guard content.utf8.count < IncludeResolver.maxExpandedBytes else { return false }
         var content = content
         return content.withUTF8 { bytes in

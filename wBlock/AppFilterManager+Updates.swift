@@ -284,9 +284,10 @@ extension AppFilterManager {
         let updater = filterUpdater
         let filtersToDownload = missingFilters
         if !filtersToDownload.isEmpty {
+            let patches = FilterPatchCache()
             activeDownloadingFilterIDs.formUnion(filtersToDownload.map(\.id))
             await boundedConcurrentForEach(filtersToDownload, operation: { filter in
-                (filter.id, await updater.fetchAndProcessFilter(filter))
+                (filter.id, await updater.fetchAndProcessFilter(filter, patches: patches))
             }, onResult: { filterID, downloaded in
                 self.activeDownloadingFilterIDs.remove(filterID)
                 if downloaded {

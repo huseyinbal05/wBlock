@@ -46,10 +46,25 @@ public actor IncludeResolver {
     public static let maxIncludedFileBytes = 10 * 1024 * 1024
     public static let maxExpandedLines = 500_000
     public static let maxExpandedBytes = 50 * 1024 * 1024
+    private static let maxConcurrentFetches = 4
 
     private struct ExpansionResult {
-        let lines: [String]
+        let lines: [Substring]
         let bytes: Int
+        let failed: Bool
+    }
+
+    private enum FetchOutcome: Sendable {
+        case content(String)
+        case httpError(Int)
+        case networkError
+    }
+
+    private enum ParsedInclude {
+        case invalid
+        case depthExceeded(URL)
+        case cycle
+        case fetch(key: String, url: URL)
     }
 
     // MARK: - Initializer
@@ -105,6 +120,23 @@ public actor IncludeResolver {
         depth: Int
     ) async -> [String] {
         await expandIncludes(
+            in: lines.map { $0[...] },
+            baseURL: baseURL,
+            sourceURL: baseURL,
+            visited: visited,
+            depth: depth,
+            maximumLines: Self.maxExpandedLines,
+            maximumBytes: Self.maxExpandedBytes
+        ).lines.map(String.init)
+    }
+
+    func expandIncludes(
+        in lines: [Substring],
+        baseURL: URL,
+        visited: Set<String>,
+        depth: Int
+    ) async -> [Substring] {
+        await expandIncludes(
             in: lines,
             baseURL: baseURL,
             sourceURL: baseURL,
@@ -139,11 +171,11 @@ public actor IncludeResolver {
             depth: depth,
             maximumLines: Self.maxExpandedLines,
             maximumBytes: Self.maxExpandedBytes
-        ).lines
+        ).lines.map(String.init)
     }
 
     private func expandIncludes(
-        in lines: [String],
+        in lines: [Substring],
         baseURL: URL,
         sourceURL: URL,
         visited: Set<String>,
@@ -151,38 +183,181 @@ public actor IncludeResolver {
         maximumLines: Int,
         maximumBytes: Int
     ) async -> ExpansionResult {
-        var result: [String] = []
+        var regularLines = 0
+        var regularBytes = 0
+        var limitExceeded = false
+        var includeSlots: [Int: ParsedInclude] = [:]
+        var distinctTargets: [(key: String, url: URL)] = []
+        var seenTargetKeys: Set<String> = []
+
+        for (index, line) in lines.enumerated() {
+            if regularLines >= maximumLines || regularBytes >= maximumBytes {
+                limitExceeded = true
+                break
+            }
+            if let rawPath = Self.includePathIfDirective(line) {
+                guard let subURL = Self.resolveSublistURL(path: rawPath, relativeTo: baseURL),
+                      Self.isSameOrigin(subURL, as: baseURL) else {
+                    includeSlots[index] = .invalid
+                    continue
+                }
+                guard depth < Self.maxDepth else {
+                    includeSlots[index] = .depthExceeded(subURL)
+                    continue
+                }
+                let normalizedKey = Self.visitKey(for: subURL)
+                guard !visited.contains(normalizedKey) else {
+                    includeSlots[index] = .cycle
+                    continue
+                }
+                includeSlots[index] = .fetch(key: normalizedKey, url: subURL)
+                if seenTargetKeys.insert(normalizedKey).inserted {
+                    distinctTargets.append((key: normalizedKey, url: subURL))
+                }
+            } else {
+                regularLines += 1
+                regularBytes += line.utf8.count + 1
+                if regularBytes > maximumBytes {
+                    limitExceeded = true
+                    break
+                }
+            }
+        }
+
+        // Fast path: no include directives at this level — avoid allocating a new array when within limits.
+        if includeSlots.isEmpty {
+            guard !limitExceeded, regularLines <= maximumLines, regularBytes <= maximumBytes else {
+                await onFetchError?(sourceURL, nil)
+                return ExpansionResult(lines: [], bytes: 0, failed: true)
+            }
+            return ExpansionResult(lines: lines, bytes: regularBytes, failed: false)
+        }
+
+        let fetchedByKey = await fetchDistinctSublists(distinctTargets)
+
+        var result: [Substring] = []
         result.reserveCapacity(min(lines.count, maximumLines))
         var resultBytes = 0
+        var hadError = false
+        var expandedByKey: [String: ExpansionResult] = [:]
 
-        for line in lines {
+        for (index, line) in lines.enumerated() {
+            if Task.isCancelled {
+                return ExpansionResult(lines: [], bytes: 0, failed: true)
+            }
             guard result.count < maximumLines, resultBytes < maximumBytes else {
                 await onFetchError?(sourceURL, nil)
-                return ExpansionResult(lines: [], bytes: 0)
+                return ExpansionResult(lines: [], bytes: 0, failed: true)
             }
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if Self.includePath(from: trimmed) != nil {
-                let expanded = await resolve(
-                    includeLine: trimmed,
-                    baseURL: baseURL,
-                    visited: visited,
-                    depth: depth,
-                    maximumLines: maximumLines - result.count,
-                    maximumBytes: maximumBytes - resultBytes
-                )
-                result.append(contentsOf: expanded.lines)
-                resultBytes += expanded.bytes
+
+            if let slot = includeSlots[index] {
+                switch slot {
+                case .invalid, .cycle:
+                    continue
+                case .depthExceeded(let subURL):
+                    hadError = true
+                    await onFetchError?(subURL, nil)
+                    continue
+                case .fetch(let key, let subURL):
+                    if let cached = expandedByKey[key] {
+                        let remainingLines = maximumLines - result.count
+                        let remainingBytes = maximumBytes - resultBytes
+                        if cached.lines.count <= remainingLines && cached.bytes <= remainingBytes {
+                            result.append(contentsOf: cached.lines)
+                            resultBytes += cached.bytes
+                        } else {
+                            hadError = true
+                            await onFetchError?(subURL, nil)
+                        }
+                        continue
+                    }
+
+                    guard let outcome = fetchedByKey[key] else {
+                        hadError = true
+                        await onFetchError?(subURL, nil)
+                        continue
+                    }
+
+                    switch outcome {
+                    case .httpError(let statusCode):
+                        hadError = true
+                        await onFetchError?(subURL, statusCode)
+                    case .networkError:
+                        hadError = true
+                        await onFetchError?(subURL, nil)
+                    case .content(let content):
+                        let evaluated = ConditionalEvaluator.evaluate(
+                            lines: ConditionalEvaluator.splitLines(content)
+                        )
+                        var nextVisited = visited
+                        nextVisited.insert(key)
+                        let expanded = await expandIncludes(
+                            in: evaluated,
+                            baseURL: subURL.deletingLastPathComponent(),
+                            sourceURL: subURL,
+                            visited: nextVisited,
+                            depth: depth + 1,
+                            maximumLines: maximumLines - result.count,
+                            maximumBytes: maximumBytes - resultBytes
+                        )
+                        result.append(contentsOf: expanded.lines)
+                        resultBytes += expanded.bytes
+                        if expanded.failed {
+                            hadError = true
+                        } else {
+                            expandedByKey[key] = expanded
+                        }
+                    }
+                }
             } else {
                 let lineBytes = line.utf8.count + 1
                 guard resultBytes + lineBytes <= maximumBytes else {
                     await onFetchError?(sourceURL, nil)
-                    return ExpansionResult(lines: [], bytes: 0)
+                    return ExpansionResult(lines: [], bytes: 0, failed: true)
                 }
                 result.append(line)
                 resultBytes += lineBytes
             }
         }
-        return ExpansionResult(lines: result, bytes: resultBytes)
+
+        return ExpansionResult(lines: result, bytes: resultBytes, failed: hadError)
+    }
+
+    private func fetchDistinctSublists(
+        _ targets: [(key: String, url: URL)]
+    ) async -> [String: FetchOutcome] {
+        guard !targets.isEmpty else { return [:] }
+        var fetchedByKey: [String: FetchOutcome] = [:]
+        fetchedByKey.reserveCapacity(targets.count)
+        let session = self.urlSession
+        let concurrency = min(Self.maxConcurrentFetches, targets.count)
+
+        await withTaskGroup(of: (String, FetchOutcome).self) { group in
+            var targetIndex = 0
+            func enqueueNext() {
+                guard !Task.isCancelled, targetIndex < targets.count else { return }
+                let target = targets[targetIndex]
+                targetIndex += 1
+                group.addTask {
+                    let outcome = await Self.fetchSublist(url: target.url, session: session)
+                    return (target.key, outcome)
+                }
+            }
+
+            for _ in 0..<concurrency {
+                enqueueNext()
+            }
+
+            while let (key, outcome) = await group.next() {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                fetchedByKey[key] = outcome
+                enqueueNext()
+            }
+        }
+        return fetchedByKey
     }
 
     private func resolve(
@@ -196,38 +371,31 @@ public actor IncludeResolver {
         guard let rawPath = Self.includePath(from: includeLine),
               let subURL = Self.resolveSublistURL(path: rawPath, relativeTo: baseURL),
               Self.isSameOrigin(subURL, as: baseURL) else {
-            return ExpansionResult(lines: [], bytes: 0)
+            return ExpansionResult(lines: [], bytes: 0, failed: false)
         }
 
         guard depth < Self.maxDepth, maximumLines > 0, maximumBytes > 0 else {
             await onFetchError?(subURL, nil)
-            return ExpansionResult(lines: [], bytes: 0)
+            return ExpansionResult(lines: [], bytes: 0, failed: true)
         }
 
         let normalizedKey = Self.visitKey(for: subURL)
         guard !visited.contains(normalizedKey) else {
-            return ExpansionResult(lines: [], bytes: 0)
+            return ExpansionResult(lines: [], bytes: 0, failed: false)
         }
         var nextVisited = visited
         nextVisited.insert(normalizedKey)
 
-        do {
-            let (data, http) = try await Self.loadBounded(
-                URLRequest(url: subURL),
-                session: urlSession,
-                maxBytes: Self.maxIncludedFileBytes
-            )
-            guard http.statusCode == 200 else {
-                await onFetchError?(subURL, http.statusCode)
-                return ExpansionResult(lines: [], bytes: 0)
-            }
-            guard let content = String(data: data, encoding: .utf8) else {
-                await onFetchError?(subURL, http.statusCode)
-                return ExpansionResult(lines: [], bytes: 0)
-            }
-
+        switch await Self.fetchSublist(url: subURL, session: urlSession) {
+        case .httpError(let statusCode):
+            await onFetchError?(subURL, statusCode)
+            return ExpansionResult(lines: [], bytes: 0, failed: true)
+        case .networkError:
+            await onFetchError?(subURL, nil)
+            return ExpansionResult(lines: [], bytes: 0, failed: true)
+        case .content(let content):
             let evaluated = ConditionalEvaluator.evaluate(
-                lines: content.components(separatedBy: .newlines)
+                lines: ConditionalEvaluator.splitLines(content)
             )
             return await expandIncludes(
                 in: evaluated,
@@ -238,10 +406,41 @@ public actor IncludeResolver {
                 maximumLines: maximumLines,
                 maximumBytes: maximumBytes
             )
-        } catch {
-            await onFetchError?(subURL, nil)
-            return ExpansionResult(lines: [], bytes: 0)
         }
+    }
+
+    private static func fetchSublist(url: URL, session: URLSession) async -> FetchOutcome {
+        do {
+            let (data, http) = try await loadBounded(
+                URLRequest(url: url),
+                session: session,
+                maxBytes: maxIncludedFileBytes
+            )
+            guard http.statusCode == 200 else {
+                return .httpError(http.statusCode)
+            }
+            guard let content = String(data: data, encoding: .utf8) else {
+                return .httpError(http.statusCode)
+            }
+            return .content(content)
+        } catch {
+            return .networkError
+        }
+    }
+
+    /// Zero-allocation include check: skips trimming unless the first non-whitespace byte is `!` or `%`.
+    private static func includePathIfDirective(_ line: Substring) -> String? {
+        guard let trimmed = ConditionalEvaluator.trimmedDirectiveCandidate(
+            line,
+            matchingFirstByte: { $0 == 0x21 || $0 == 0x25 }
+        ) else {
+            return nil
+        }
+        let utf8 = trimmed.utf8
+        guard utf8.starts(with: "!#include".utf8) || utf8.starts(with: "%include ".utf8) else {
+            return nil
+        }
+        return includePath(from: String(trimmed))
     }
 
     private enum BoundedFetchError: Error {

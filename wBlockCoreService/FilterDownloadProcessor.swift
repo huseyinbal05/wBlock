@@ -49,6 +49,8 @@ public enum FilterDownloadProcessor {
         var data: Data
         var filter: FilterList
         let strippedDirectives: [String]
+        let normalizedDigest: String
+        let sourceSHA256: String
         /// The raw body for uBO-style delta updates. Nil for lists without `! Diff-Path:`.
         let baselineData: Data?
     }
@@ -61,11 +63,13 @@ public enum FilterDownloadProcessor {
         etag: String?,
         lastModified: String?,
         urlSession: URLSession,
+        precomputedNormalized: NormalizedFilterContent? = nil,
         onIncludeFetchError: IncludeResolver.FetchErrorHandler? = nil
-    ) async throws -> (filter: FilterList, strippedDirectives: [String]) {
+    ) async throws -> (filter: FilterList, strippedDirectives: [String], normalizedDigest: String) {
         var expanded = try await expandSource(
             data: data, sourceURL: sourceURL, filter: filter,
-            urlSession: urlSession, onIncludeFetchError: onIncludeFetchError)
+            urlSession: urlSession, precomputedNormalized: precomputedNormalized,
+            onIncludeFetchError: onIncludeFetchError)
         expanded.filter.etag = etag
         expanded.filter.serverLastModified = lastModified
 
@@ -85,13 +89,14 @@ public enum FilterDownloadProcessor {
         } else {
             try FilterArtifactStorage.write(expanded.data, to: stagedFileURL)
         }
-        let sourceSHA256 = FilterUpdateResponseClassifier.sha256Hex(expanded.data)
+        let sourceSHA256 = expanded.sourceSHA256
         // The staged copy is on disk, so drop the in-memory body before publishing.
         expanded.data = Data()
 
         let updatedFilter = expanded.filter
         let baselineData = expanded.baselineData
         let strippedDirectives = expanded.strippedDirectives
+        let normalizedDigest = expanded.normalizedDigest
         let revisionStoreURL = containerURL.appendingPathComponent(
             PendingFilterUpdateRevisions.filename,
             isDirectory: false
@@ -136,7 +141,7 @@ public enum FilterDownloadProcessor {
             throw ProcessingError.publicationFailed(underlying: error)
         }
 
-        return (filter: updatedFilter, strippedDirectives: strippedDirectives)
+        return (filter: updatedFilter, strippedDirectives: strippedDirectives, normalizedDigest: normalizedDigest)
     }
 
     /// Decodes, normalizes, and expands includes. The raw and normalized copies
@@ -146,6 +151,7 @@ public enum FilterDownloadProcessor {
         sourceURL: URL,
         filter: FilterList,
         urlSession: URLSession,
+        precomputedNormalized: NormalizedFilterContent?,
         onIncludeFetchError: IncludeResolver.FetchErrorHandler?
     ) async throws -> ExpandedSource {
         guard data.count <= FilterListTooLargeError.maxBytes else {
@@ -154,13 +160,24 @@ public enum FilterDownloadProcessor {
         guard FilterUpdateResponseClassifier.looksLikeFilterListData(data) else {
             throw ProcessingError.decodingFailed
         }
-        let normalized = try normalize(data)
-        guard normalized.rawCount <= FilterListTooLargeError.maxRules else {
-            throw FilterListTooLargeError(ruleCount: normalized.rawCount)
+
+        let normalized = try precomputedNormalized.map {
+            SourceNormalization(
+                content: $0.content,
+                strippedDirectives: $0.strippedDirectives,
+                hasDiffMetadata: $0.hasDiffMetadata,
+                precomputedDigest: $0.sha256Hex
+            )
+        } ?? normalize(data)
+        let rawCount = FilterList.countRules(in: normalized.content)
+
+        guard rawCount <= FilterListTooLargeError.maxRules else {
+            throw FilterListTooLargeError(ruleCount: rawCount)
         }
 
+        let preprocessingUnchanged = filter.isOptimizedBuiltin || FilterPreprocessor.canPassThroughUnchanged(normalized.content)
         let finalContent: String
-        if filter.isOptimizedBuiltin {
+        if preprocessingUnchanged {
             finalContent = normalized.content
         } else {
             let includeFailureTracker = IncludeFailureTracker()
@@ -194,10 +211,18 @@ public enum FilterDownloadProcessor {
             from: finalContent,
             sanitize: true
         )
-        let expandedRuleCount = FilterList.countRules(in: finalContent)
+        let expandedRuleCount = preprocessingUnchanged ? rawCount : FilterList.countRules(in: finalContent)
         guard expandedRuleCount <= FilterListTooLargeError.maxRules else {
             throw FilterListTooLargeError(ruleCount: expandedRuleCount)
         }
+        let normalizedDigest = normalized.precomputedDigest
+            ?? (preprocessingUnchanged
+                ? FilterUpdateResponseClassifier.sha256Hex(finalData)
+                : DigestSupport.sha256Hex(normalized.content))
+        let sourceSHA256 = preprocessingUnchanged
+            ? normalizedDigest
+            : FilterUpdateResponseClassifier.sha256Hex(finalData)
+
         var updatedFilter = FilterListRemoteMetadataPolicy.applying(
             title: metadata.title,
             description: metadata.description,
@@ -206,20 +231,27 @@ public enum FilterDownloadProcessor {
         )
         updatedFilter.sourceRuleCount = expandedRuleCount
         updatedFilter.sourceSizeBytes = finalData.count
-        updatedFilter.rawSourceRuleCount = normalized.rawCount
+        updatedFilter.rawSourceRuleCount = rawCount
         updatedFilter.lastUpdated = Date()
         return ExpandedSource(
             data: finalData,
             filter: updatedFilter,
             strippedDirectives: normalized.strippedDirectives,
+            normalizedDigest: normalizedDigest,
+            sourceSHA256: sourceSHA256,
             // Stored as the raw body, so the delta baseline keeps the exact input bytes.
             baselineData: normalized.hasDiffMetadata ? data : nil
         )
     }
 
-    private static func normalize(
-        _ data: Data
-    ) throws -> (content: String, rawCount: Int, strippedDirectives: [String], hasDiffMetadata: Bool) {
+    private struct SourceNormalization {
+        let content: String
+        let strippedDirectives: [String]
+        let hasDiffMetadata: Bool
+        let precomputedDigest: String?
+    }
+
+    private static func normalize(_ data: Data) throws -> SourceNormalization {
         guard let rawContent = String(data: data, encoding: .utf8) else {
             throw ProcessingError.decodingFailed
         }
@@ -227,11 +259,11 @@ public enum FilterDownloadProcessor {
         let content = FilterListContentProcessing.normalizedContent(from: rawContent) {
             if !strippedDirectives.contains($0) { strippedDirectives.append($0) }
         }
-        return (
+        return SourceNormalization(
             content: content,
-            rawCount: FilterList.countRules(in: content),
             strippedDirectives: strippedDirectives,
-            hasDiffMetadata: FilterDiffUpdater.parseMetadata(from: rawContent) != nil
+            hasDiffMetadata: FilterDiffUpdater.parseMetadata(from: rawContent) != nil,
+            precomputedDigest: nil
         )
     }
 }

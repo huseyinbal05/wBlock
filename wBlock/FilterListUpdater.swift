@@ -31,11 +31,13 @@ final class FilterListUpdater: @unchecked Sendable {
         let servedFallback: Bool
         let etag: String?
         let lastModified: String?
+        let normalizedDigest: String?
 
-        init(from result: FilterListFetchResult) {
+        init(from result: FilterListFetchResult, normalizedDigest: String? = nil) {
             data = result.data
             sourceURL = result.sourceURL
             servedFallback = result.servedFallback
+            self.normalizedDigest = normalizedDigest
             if result.servedFallback {
                 etag = nil
                 lastModified = nil
@@ -293,7 +295,7 @@ final class FilterListUpdater: @unchecked Sendable {
             let result = try await fetch(filter, validators: validators, patches: patches, timeout: 12)
             let data = result.data
             let httpResponse = result.response
-            let responseStatus = FilterUpdateResponseClassifier.classify(
+            let classification = FilterUpdateResponseClassifier.classifyWithNormalized(
                 statusCode: httpResponse.statusCode, responseData: data,
                 localData: self.localDataForComparison(filter: filter),
                 usedFallbackMirror: result.servedFallback,
@@ -304,12 +306,17 @@ final class FilterListUpdater: @unchecked Sendable {
                     uuid: filter.id.uuidString, etag: nil, lastModified: nil)
             }
 
-            switch responseStatus {
+            switch classification.status {
             case .notModified:
                 return .upToDate
             case .updatedContent:
                 await pendingDownloads.store(
-                    filter.id, download: CachedFilterDownload(from: result))
+                    filter.id,
+                    download: CachedFilterDownload(
+                        from: result,
+                        normalizedDigest: classification.normalized?.sha256Hex
+                    )
+                )
                 return .updateAvailable
             case .unchangedContent:
                 // A successful primary response may refresh its validators.
@@ -484,12 +491,9 @@ final class FilterListUpdater: @unchecked Sendable {
         }
         let responseEtag = download.etag
         let responseLastModified = download.lastModified
-        if !FilterUpdateResponseClassifier.contentDiffers(
-            remoteData: download.data,
-            localData: localDataForComparison(filter: filter),
-            usedFallbackMirror: download.servedFallback,
-            localNormalizedDigest: localNormalizedDigest(for: filter)
-        ) {
+        let localDigest = localNormalizedDigest(for: filter)
+
+        func recordUnchangedValidatorsIfNeeded() async {
             if responseEtag != nil || responseLastModified != nil {
                 await ProtobufDataManager.shared.setFilterValidators(
                     uuid,
@@ -497,6 +501,24 @@ final class FilterListUpdater: @unchecked Sendable {
                     lastModified: responseLastModified
                 )
             }
+        }
+
+        if let cachedDigest = download.normalizedDigest,
+           let localDigest,
+           !download.servedFallback,
+           cachedDigest == localDigest {
+            await recordUnchangedValidatorsIfNeeded()
+            return .unchanged
+        }
+
+        let comparison = FilterUpdateResponseClassifier.compareContent(
+            remoteData: download.data,
+            localData: localDataForComparison(filter: filter),
+            usedFallbackMirror: download.servedFallback,
+            localNormalizedDigest: localDigest
+        )
+        if !comparison.differs {
+            await recordUnchangedValidatorsIfNeeded()
             return .unchanged
         }
 
@@ -506,7 +528,7 @@ final class FilterListUpdater: @unchecked Sendable {
             return .failed
         }
 
-        let processed: (filter: FilterList, strippedDirectives: [String])
+        let processed: (filter: FilterList, strippedDirectives: [String], normalizedDigest: String)
         do {
             processed = try await FilterDownloadProcessor.processAndPublish(
                 data: download.data,
@@ -516,6 +538,7 @@ final class FilterListUpdater: @unchecked Sendable {
                 etag: responseEtag,
                 lastModified: responseLastModified,
                 urlSession: urlSession,
+                precomputedNormalized: comparison.normalized,
                 onIncludeFetchError: { subURL, statusCode in
                     let statusStr = statusCode.map { "\($0)" } ?? "network error"
                     await ConcurrentLogManager.shared.warning(
@@ -557,7 +580,7 @@ final class FilterListUpdater: @unchecked Sendable {
             )
         }
 
-        FilterListNormalizedDigest.record(body: download.data, for: filter, containerURL: containerURL)
+        FilterListNormalizedDigest.record(digest: processed.normalizedDigest, for: filter, containerURL: containerURL)
 
         await ProtobufDataManager.shared.setFilterValidators(
             uuid,
@@ -589,8 +612,8 @@ final class FilterListUpdater: @unchecked Sendable {
         return .updated
     }
 
-    func fetchAndProcessFilter(_ filter: FilterList) async -> Bool {
-        await fetchAndProcessFilterResult(filter, patches: FilterPatchCache()).succeeded
+    func fetchAndProcessFilter(_ filter: FilterList, patches: FilterPatchCache? = nil) async -> Bool {
+        await fetchAndProcessFilterResult(filter, patches: patches ?? FilterPatchCache()).succeeded
     }
 
     private func refreshFilters(
