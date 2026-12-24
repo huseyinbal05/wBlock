@@ -92,32 +92,42 @@ enum FilterEngineStore {
     /// a subframe, nil for a top frame.
     static func lookup(url: URL, topURL: URL?, groupIdentifier: String) throws -> [String: Any]? {
         try WebExtensionGate.shared.withLock {
-            let paths = try containerPaths(for: groupIdentifier)
-            // Each publish atomically replaces the file, so its stamp changes;
-            // the snapshot is read and mapped only then.
-            guard let stamp = FileStamp.capture(atPath: paths.engineFilePath) else {
-                cached = nil
-                return nil
-            }
-            if cached?.groupIdentifier != groupIdentifier || cached?.stamp != stamp {
-                guard let snapshot = readSnapshot(in: paths.directory) else {
-                    cached = nil
-                    return nil
-                }
-                cached = (
-                    groupIdentifier,
-                    stamp,
-                    snapshot.timestamp,
-                    try WBEngine.Engine(path: paths.engineFilePath, offset: headerLength)
-                )
-            }
-            guard let (_, _, timestamp, engine) = cached,
+            guard let (_, _, timestamp, engine, _) = try loadEngineLocked(groupIdentifier: groupIdentifier),
                   var payload = try JSONSerialization.jsonObject(with: engine.lookup(url: url.absoluteString, topUrl: topURL?.absoluteString)) as? [String: Any]
             else { return nil }
             payload["css"] = payload.removeValue(forKey: "hide")
             payload["engineTimestamp"] = timestamp
             return payload
         }
+    }
+
+    /// Compact host-presence index for `groupIdentifier`, cached per published snapshot.
+    static func hostIndex(groupIdentifier: String) -> (timestamp: Int64, index: [String: Any])? {
+        try? WebExtensionGate.shared.withLock {
+            guard let entry = try loadEngineLocked(groupIdentifier: groupIdentifier) else { return nil }
+            if let existing = entry.hostIndex { return (entry.timestamp, existing) }
+            guard var index = try JSONSerialization.jsonObject(with: entry.engine.hostIndex()) as? [String: Any] else { return nil }
+            if var dp = index["defaultPayload"] as? [String: Any] {
+                dp["css"] = dp.removeValue(forKey: "hide")
+                index["defaultPayload"] = dp
+            }
+            cached = (entry.groupIdentifier, entry.stamp, entry.timestamp, entry.engine, index)
+            return (entry.timestamp, index)
+        }
+    }
+
+    private static func loadEngineLocked(groupIdentifier: String) throws -> (
+        groupIdentifier: String, stamp: FileStamp, timestamp: Int64, engine: WBEngine.Engine, hostIndex: [String: Any]?
+    )? {
+        let paths = try containerPaths(for: groupIdentifier)
+        // Each publish atomically replaces the file, so its stamp changes;
+        // the snapshot is read and mapped only then.
+        guard let stamp = FileStamp.capture(atPath: paths.engineFilePath) else { cached = nil; return nil }
+        if let existing = cached, existing.groupIdentifier == groupIdentifier, existing.stamp == stamp { return existing }
+        guard let snapshot = readSnapshot(in: paths.directory) else { cached = nil; return nil }
+        let next = (groupIdentifier, stamp, snapshot.timestamp, try WBEngine.Engine(path: paths.engineFilePath, offset: headerLength), nil as [String: Any]?)
+        cached = next
+        return next
     }
 
     private static func containerPaths(for groupIdentifier: String) throws -> ContainerPaths {
@@ -138,7 +148,9 @@ enum FilterEngineStore {
 
     /// Cached container paths and last-loaded engine. Guarded by WebExtensionGate.
     nonisolated(unsafe) private static var cachedPathsByGroup: [String: ContainerPaths] = [:]
-    nonisolated(unsafe) private static var cached: (groupIdentifier: String, stamp: FileStamp, timestamp: Int64, engine: WBEngine.Engine)?
+    nonisolated(unsafe) private static var cached: (
+        groupIdentifier: String, stamp: FileStamp, timestamp: Int64, engine: WBEngine.Engine, hostIndex: [String: Any]?
+    )?
 
     /// Maps the file, so a header read touches one page. Publishes replace the
     /// file by rename, so the engine's own mapping stays valid while it is in use.

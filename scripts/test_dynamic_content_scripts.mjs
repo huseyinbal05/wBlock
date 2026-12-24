@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import {
-  BACKGROUND_FILES, CONTENT_FILES, createSuite, makeBackgroundHarness, makeContentHarness, makeFakeElement, repoRoot, resDir, settle, withMockEnv,
+  BACKGROUND_FILES, CONTENT_FILES, createSuite, makeBackgroundHarness, makeBloomB64, makeContentHarness, makeFakeElement, repoRoot, resDir, settle, withMockEnv,
 } from "./helpers/extension-harness.mjs";
 
 const suite = createSuite("dynamic content script checks");
@@ -774,6 +774,59 @@ for (const [label, dir] of [["extension-src", path.join(repoRoot, "extension-src
       && asleepNoToken.ret === true && failedCleanly
       && asleep.ret === true && asleep.payload?.ok === true && asleep.payload.handledBy === "zapper-content"
       && elementsById.has("wblock-zapper-root") && initialApplied && asleepStaged);
+}
+
+// 8. Userscript host-presence bitset removes <all_urls> registration, injects on-demand in parallel with prefetch, and warms origin.
+{
+  for (const [label, bgPath] of BACKGROUND_FILES) {
+    let usIndex = { active: true, allUrls: false, hasEntity: true, bits: makeBloomB64(["match.example", "entity.*"]), k: 7, version: "us-v1" };
+    let getUserScriptCalls = 0;
+    const startupState = () => ({
+      ok: true, stateDigest: usIndex.version,
+      dynamicScripts: { ...defaultDynamicState, userScriptsActive: true, userScriptsIndex: usIndex },
+      noAutoplay: { active: false }, globalPrivacyControl: { enabled: false },
+      removeParamDNR: { ok: true, version: "v1", count: 0, rules: [], unchanged: true, ruleIdBase: 1500000, ruleIdLimit: 1650000 },
+    });
+    const h = makeBackgroundHarness({
+      source: readFileSync(bgPath, "utf8"),
+      initialRegisteredScripts: [
+        { id: "wblock-userscripts", js: ["userscript-injector.js"], matches: ["<all_urls>"], allFrames: true, runAt: "document_start" },
+        { id: "wblock-userscript-https-warmed.entity.co.uk", js: ["userscript-injector.js"], matches: ["https://warmed.entity.co.uk/*"] },
+      ],
+      nativeHandler: (m) => {
+        if (m.action === "getExtensionStartupState") return startupState();
+        if (m.action === "getDynamicScriptsState") return { ok: true, ...defaultDynamicState, userScriptsActive: true, userScriptsIndex: usIndex };
+        if (m.action === "getUserScripts") {
+          getUserScriptCalls += 1;
+          return { userScripts: /match\.example|entity\.co\.uk/.test(m.url) ? [{ id: "s1", name: "S1" }] : [], validated: true };
+        }
+        return undefined;
+      },
+    });
+    await settle(25);
+    const unregisteredAllUrls = !h.getRegistered().some((s) => s.id === "wblock-userscripts");
+    const missInit = await h.onMessage({ type: "InitContentScript", includeUserScripts: false }, { tab: { id: 1, url: "https://clean.example/" }, frameId: 0, url: "https://clean.example/" });
+    const missEnsure = await h.onMessage({ action: "wblock:ensureUserscriptInjector" }, { tab: { id: 1, url: "https://clean.example/" }, frameId: 0, url: "https://clean.example/" });
+    const missSkipped = missInit?.userScriptsActive === false && missEnsure?.active === false && missEnsure?.injected === false && h.executed.length === 0 && getUserScriptCalls === 0;
+
+    const hitSender = { tab: { id: 2, url: "https://sub.match.example/page" }, frameId: 0, url: "https://sub.match.example/page" };
+    const hitInit = await h.onMessage({ type: "InitContentScript", includeUserScripts: false }, hitSender);
+    const hitInjected = h.executed.some((e) => e.target?.tabId === 2 && e.files?.includes("userscript-injector.js"));
+    const usReply = await h.onMessage({ action: "getUserScripts", includeContent: true }, hitSender);
+    const hitCalls = getUserScriptCalls;
+    await settle(20);
+    await h.onMessage({ type: "InitContentScript", includeUserScripts: false }, { tab: { id: 3, url: "https://warmed.entity.co.uk/" }, frameId: 0, url: "https://warmed.entity.co.uk/" });
+    const warmedSkippedExec = !h.executed.some((e) => e.target?.tabId === 3 && e.files?.includes("userscript-injector.js"));
+    const warmedOrigin = h.getRegistered().some((s) => s.id === "wblock-userscript-https-sub.match.example");
+
+    usIndex = { active: true, allUrls: true, hasEntity: false, bits: "", k: 7, version: "us-v2" };
+    h.nativePortMessage({ action: "wblock:userscriptsChanged" });
+    await settle(25);
+    check(`[${label}] userscript host bitset skips misses, prefetches + injects on hit, warms origin, and restores <all_urls> when needed`,
+      unregisteredAllUrls && missSkipped && hitInit?.userScriptsActive === true && hitInjected
+        && hitCalls === 1 && getUserScriptCalls === 2 && usReply?.validated === true && usReply?.userScripts?.length === 1
+        && warmedSkippedExec && warmedOrigin && h.getRegistered().some((s) => s.id === "wblock-userscripts"));
+  }
 }
 
 suite.finish();

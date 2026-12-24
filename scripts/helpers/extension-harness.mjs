@@ -27,6 +27,21 @@ export const deferred = () => {
   const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
   return { promise, resolve, reject };
 };
+export const makeBloomB64 = (keys) => {
+  const byteLen = Math.min(1 << 20, Math.max(64, Math.ceil((keys.length * 12) / 8)));
+  const bitCount = byteLen * 8, bytes = new Uint8Array(byteLen);
+  for (const key of keys) {
+    let h1 = 2166136261 >>> 0, h2 = 33554467 >>> 0;
+    for (let i = 0; i < key.length; i += 1) {
+      const b = key.charCodeAt(i) & 0xff;
+      h1 = Math.imul(h1 ^ b, 16777619) >>> 0;
+      h2 = Math.imul(h2 ^ b, 2246822519) >>> 0;
+    }
+    h2 = (h2 | 1) >>> 0;
+    for (let i = 0; i < 7; i += 1) { const bit = ((h1 + Math.imul(i, h2)) >>> 0) % bitCount; bytes[bit >> 3] |= 1 << (bit & 7); }
+  }
+  return Buffer.from(bytes).toString("base64");
+};
 
 export function createSuite(label = "tests") {
   let failures = 0;
@@ -176,7 +191,7 @@ export function makeBackgroundHarness({
     onInstalled: makeEvent(onListenerAdd), onStartup: makeEvent(onListenerAdd),
     onTabUpdated: makeEvent(onListenerAdd), onTabActivated: makeEvent(onListenerAdd),
     onTabCreated: makeEvent(onListenerAdd), onTabRemoved: makeEvent(onListenerAdd),
-    onContextMenuClicked: makeEvent(onListenerAdd),
+    onContextMenuClicked: makeEvent(onListenerAdd), onWindowFocusChanged: makeEvent(onListenerAdd),
   };
 
   const state = {
@@ -239,6 +254,7 @@ export function makeBackgroundHarness({
       update: async (tabId, props) => { state.tabUpdates.push({ tabId, props }); },
       onUpdated: events.onTabUpdated, onActivated: events.onTabActivated, onCreated: events.onTabCreated, onRemoved: events.onTabRemoved,
     },
+    windows: { WINDOW_ID_NONE: -1, onFocusChanged: events.onWindowFocusChanged },
     contextMenus: {
       removeAll: async () => { contextMenuLog.removeAllCalls += 1; contextMenuItems.clear(); },
       create: async (props) => {

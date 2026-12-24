@@ -393,6 +393,18 @@ pub unsafe extern "C" fn wbe_engine_lookup(
     })
 }
 
+/// Host-presence index JSON for `engine`. Free with `wbe_string_free`.
+/// # Safety
+/// `engine` must be NULL or a live handle from `wbe_engine_open`.
+#[no_mangle]
+pub unsafe extern "C" fn wbe_engine_host_index(engine: *const Engine) -> *mut c_char {
+    guard(ptr::null_mut(), || {
+        let engine = engine.as_ref().ok_or("engine is NULL")?;
+        let json = serde_json::to_string(&engine.host_index()).map_err(|e| e.to_string())?;
+        Ok(to_c(json)?.into_raw())
+    })
+}
+
 /// # Safety
 /// `engine` must be NULL or a live handle from `wbe_engine_open`, not yet freed.
 #[no_mangle]
@@ -579,6 +591,8 @@ mod tests {
             assert!(json.contains(r#""hide":[".ad"]"#) && json.contains(r#""scriptlets":[["set-constant","a","true"]]"#) && json.contains(r#""urlScoped":false"#), "{json}");
             let scoped_json = take(wbe_engine_lookup(engine, c("https://scoped.example/other").as_ptr(), ptr::null()));
             assert!(scoped_json.contains(r#""urlScoped":true"#), "{scoped_json}");
+            let index_json = take(wbe_engine_host_index(engine));
+            assert!(index_json.contains(r#""bits":""#) && index_json.contains(r#""defaultPayload""#), "{index_json}");
             wbe_engine_free(engine);
         }
     }

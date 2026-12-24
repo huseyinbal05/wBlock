@@ -98,6 +98,8 @@ WbeEngine *wbe_engine_open(const char *path, size_t offset);
 /* PagePayload JSON: {"hide":[..],"procedural":[..],"scriptlets":[[name,args..],..],"generichide":bool,"urlScoped":bool}.
    top_url is NULL for a top frame, else the page embedding the frame (for `name>>` scriptlets). */
 char *wbe_engine_lookup(const WbeEngine *engine, const char *url, const char *top_url);
+/* Host-presence index JSON for skipping zero-rule frames; free with wbe_string_free. */
+char *wbe_engine_host_index(const WbeEngine *engine);
 void wbe_engine_free(WbeEngine *engine);
 
 /* Registrable domain (eTLD+1) of host, or NULL for a public suffix; free with wbe_string_free. */

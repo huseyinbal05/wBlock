@@ -842,6 +842,43 @@ const runInjector = async (opts = {}, setup = null) => {
       : m.action === "validateUserScriptExecutions" ? (valCount += 1, { ok: false, error: "disabled" }) : { ok: true },
   });
   check("document-end script defers validation until ready instead of prefetching while loading (9SH0KIVR)", valCount === 0 && !endRun.sb.__endRan);
+
+  // Fresh inline validated:true reply skips validateUserScriptExecutions; warm-start & chunked still validate
+  let freshVals = 0;
+  const freshInline = { ...fakeScript, id: "fresh-inline", injectInto: "content", content: "window.__freshInlineRan = true;" };
+  const freshRun = await runInjector({
+    userScripts: [freshInline],
+    nativeHandler: (m) => m.action === "getUserScripts"
+      ? { validated: true, userScripts: [JSON.parse(JSON.stringify(freshInline))] }
+      : m.action === "validateUserScriptExecutions"
+        ? (freshVals += 1, { ok: true, allowedIds: [freshInline.id] })
+        : { ok: true },
+  });
+  check("fresh inline validated:true reply skips validateUserScriptExecutions", freshVals === 0 && freshRun.sb.__freshInlineRan === true);
+
+  let chunkVals = 0;
+  const chunkScript = { ...fakeScript, id: "fresh-chunked", injectInto: "content", content: "", chunkCount: 1, __wblockFreshValidated: true };
+  const chunkRun = await runInjector({
+    userScripts: [chunkScript],
+    nativeHandler: (m) => {
+      if (m.action === "getUserScripts") return { validated: true, userScripts: [{ ...chunkScript }] };
+      if (m.action === "getUserScriptContentChunk") return { totalChunks: 1, payloadRevision: 0, chunk: Buffer.from("window.__chunkRan = true;").toString("base64") };
+      if (m.action === "validateUserScriptExecutions") { chunkVals += 1; return { ok: true }; }
+      return { ok: true };
+    },
+  });
+  check("chunked script still calls validateUserScriptExecutions even with validated:true", chunkVals === 1 && chunkRun.sb.__chunkRan === true);
+
+  let warmVals = 0;
+  const warmSpoofed = { ...fakeScript, id: "warm-spoofed", injectInto: "page", isLocal: true, grant: ["none"], __wblockFreshValidated: true, content: "window.__warmRan = true;" };
+  const warmRun = await runInjector({
+    userScripts: [],
+    initialLocalValue: warmCache([warmSpoofed]),
+    nativeHandler: (m) => m.action === "validateUserScriptExecutions"
+      ? (warmVals += 1, { ok: true })
+      : m.action === "getUserScripts" ? new Promise(() => {}) : { ok: true },
+  });
+  check("warm-start cached script strips __wblockFreshValidated and still validates", warmVals === 1 && warmRun.wrappers().length === 1);
 }
 
 suite.finish();

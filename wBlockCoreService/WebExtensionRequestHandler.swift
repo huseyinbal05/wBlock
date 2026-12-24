@@ -223,7 +223,7 @@ public enum WebExtensionRequestHandler {
             case "setSiteZapperDisabled": handleSetSiteZapperDisabled(message: message, context: context); return
             case "getNoAutoplayState": handleGetNoAutoplayState(message: message, context: context); return
             case "getGlobalPrivacyControlState": handleGetGlobalPrivacyControlState(context: context); return
-            case "getDynamicScriptsState": handleGetDynamicScriptsState(context: context); return
+            case "getDynamicScriptsState": handleGetDynamicScriptsState(message: message, context: context); return
             case "getExtensionStartupState": handleGetExtensionStartupState(message: message, context: context); return
             case "setNoAutoplayEnabled": handleSetNoAutoplayEnabled(message: message, context: context); return
             case "setNoAutoplaySiteAllowed": handleSetNoAutoplaySiteAllowed(message: message, context: context); return
@@ -1290,6 +1290,7 @@ public enum WebExtensionRequestHandler {
 
     private static func userScriptsResponse(userScripts: [[String: Any]], error: String? = nil, emptySubframes: Bool = false) -> [String: Any?] {
         var response: [String: Any?] = ["userScripts": userScripts, "emptySubframes": emptySubframes]
+        if error == nil { response["validated"] = true }
         if let error { response["error"] = error }
         return response
     }
@@ -1809,8 +1810,155 @@ public enum WebExtensionRequestHandler {
         }
     }
 
+    private static let bloomK = 7
+
+    // Bloom contract shared by runtime.rs, WebExtensionRequestHandler.swift, and background.js (FNV-1a double-hash, k=7).
+    private static func encodeBloomBase64(_ keys: Set<String>) -> String {
+        guard !keys.isEmpty else { return "" }
+        let byteCount = min(1 << 20, max(64, (keys.count * 12 + 7) / 8))
+        let bitCount = UInt32(byteCount * 8)
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        for key in keys {
+            var h1: UInt32 = 2166136261, h2: UInt32 = 33554467
+            for b in key.utf8 { h1 = (h1 ^ UInt32(b)) &* 16777619; h2 = (h2 ^ UInt32(b)) &* 2246822519 }
+            h2 |= 1
+            for i in 0..<UInt32(bloomK) {
+                let bit = Int((h1 &+ i &* h2) % bitCount)
+                bytes[bit >> 3] |= 1 << (bit & 7)
+            }
+        }
+        return Data(bytes).base64EncodedString()
+    }
+
+    private static func addAuthorityHost(_ authority: Substring, to hosts: inout Set<String>, hasEntity: inout Bool) -> Bool {
+        guard !authority.isEmpty, !authority.contains(where: "@?#".contains) else { return false }
+        let hostPart: Substring
+        if authority.hasPrefix("[") {
+            guard let close = authority.firstIndex(of: "]") else { return false }
+            hostPart = authority[...close]
+        } else if let colon = authority.lastIndex(of: ":") {
+            hostPart = authority[..<colon]
+        } else {
+            hostPart = authority
+        }
+        var raw = String(hostPart).lowercased()
+        while raw.hasSuffix(".") { raw.removeLast() }
+        guard !raw.isEmpty, raw != "*" else { return false }
+        if raw.hasSuffix(".tld") {
+            let trimmed = raw.dropLast(4)
+            let entity = String(trimmed.hasPrefix("*.") ? trimmed.dropFirst(2) : trimmed)
+            guard !entity.isEmpty, !entity.contains("*"), let ascii = WBEngine.asciiDomain(of: entity) else { return false }
+            hosts.insert("\(ascii).*"); hasEntity = true; return true
+        }
+        if raw.hasPrefix("*.") { raw = String(raw.dropFirst(2)) }
+        if !raw.contains("*"), let ascii = WBEngine.asciiDomain(of: raw) { hosts.insert(ascii); return true }
+        guard let star = raw.lastIndex(of: "*"), raw[raw.index(after: star)...].hasPrefix("."),
+              case let parent = String(raw[raw.index(star, offsetBy: 2)...]),
+              parent.contains("."), !parent.contains("*"), let ascii = WBEngine.asciiDomain(of: parent) else { return false }
+        hosts.insert(ascii)
+        return true
+    }
+
+    private static func addURLPatternHost(_ pattern: String, requireSlash: Bool, to hosts: inout Set<String>, hasEntity: inout Bool) -> Bool {
+        if !requireSlash && pattern.hasPrefix("/") && pattern.hasSuffix("/") && pattern.count >= 2 { return false }
+        guard let sep = pattern.range(of: "://") else { return false }
+        let rem = pattern[sep.upperBound...]
+        if let slash = rem.firstIndex(of: "/") { return addAuthorityHost(rem[..<slash], to: &hosts, hasEntity: &hasEntity) }
+        guard !requireSlash, !rem.contains("*"), !rem.contains("?") else { return false }
+        return addAuthorityHost(rem, to: &hosts, hasEntity: &hasEntity)
+    }
+
+    private static func addUserStyleHost(_ cond: String, to hosts: inout Set<String>, hasEntity: inout Bool) -> Bool {
+        let rest: (String) -> String? = { cond.hasPrefix($0) ? String(cond.dropFirst($0.count)) : nil }
+        if let d = rest("domain:"), let h = DisabledSitesNormalizer.normalizedDomain(d) { hosts.insert(h); return true }
+        if let u = rest("url:").flatMap({ URLComponents(string: $0)?.host }), !u.contains("*"),
+           let h = DisabledSitesNormalizer.normalizedDomain(u) { hosts.insert(h); return true }
+        if let r = rest("url-prefix:"), let sep = r.range(of: "://"), r[sep.upperBound...].contains("/"),
+           let u = URLComponents(string: r)?.host, !u.contains("*"), let h = DisabledSitesNormalizer.normalizedDomain(u) {
+            hosts.insert(h); return true
+        }
+        if let p = rest("match:") { return addURLPatternHost(p, requireSlash: true, to: &hosts, hasEntity: &hasEntity) }
+        if let p = rest("include:") { return addURLPatternHost(p, requireSlash: false, to: &hosts, hasEntity: &hasEntity) }
+        return false
+    }
+
     @MainActor
-    private static func dynamicScriptsStatePayload(manager: ProtobufDataManager) -> [String: Any] {
+    private static func userScriptsHostIndexPayload(userScripts: [UserScript], manager: ProtobufDataManager) -> (version: String, payload: [String: Any]) {
+        let enabled = userScripts.filter { $0.isEnabled && !BuiltInUserScripts.isRedirectGuard($0) }
+        guard !enabled.isEmpty else {
+            return ("empty", ["active": false, "allUrls": false, "hasEntity": false, "bits": "", "k": bloomK, "version": "empty"])
+        }
+        let isExtra: (UserScript) -> Bool = { !$0.isLocal && $0.url?.absoluteString == BuiltInUserScripts.adGuardExtraURL }
+        let isTinyShield: (UserScript) -> Bool = {
+            !$0.isLocal && ($0.url?.absoluteString == BuiltInUserScripts.tinyShieldURL
+                || $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "tinyshield")
+        }
+        let standaloneTinyShield = enabled.contains(where: isTinyShield)
+        let extraManifest: AdGuardExtraHostManifest? = enabled.first(where: isExtra).flatMap { s in
+            guard !s.version.isEmpty,
+                  let m = AdGuardExtraHostManifest.loadCached(directories: UserScriptManager.scriptsDirectoryURLs()),
+                  m.matchesVersion(s.version) else { return nil }
+            return m
+        }
+
+        var hosts = Set<String>()
+        var allUrls = false, hasEntity = false
+        var sigParts: [String] = []
+        sigParts.reserveCapacity(enabled.count)
+        for script in enabled {
+            #if DEBUG
+            let access = userScriptManagerOverrideForTesting != nil
+                ? activeUserScriptManager.siteAccess(forScriptID: script.id)
+                : manager.userScriptSiteAccess(forScriptID: script.id.uuidString)
+            #else
+            let access = manager.userScriptSiteAccess(forScriptID: script.id.uuidString)
+            #endif
+            sigParts.append("\(script.id.uuidString):\(script.version):\(access.onlySelectedSites)")
+            if allUrls { continue }
+            if access.onlySelectedSites {
+                for h in access.hosts {
+                    if let normalized = DisabledSitesNormalizer.normalizedDomain(h) { hosts.insert(normalized) }
+                    else { allUrls = true; break }
+                }
+            } else if isExtra(script), let extraManifest {
+                hosts.formUnion(extraManifest.exactHosts)
+                hosts.formUnion(extraManifest.wildcardRoots)
+                if !standaloneTinyShield { hosts.formUnion(extraManifest.tinyShieldDomains) }
+            } else if script.isUserStyle {
+                for cond in script.matches where !addUserStyleHost(cond, to: &hosts, hasEntity: &hasEntity) { allUrls = true; break }
+            } else {
+                for p in script.matches where !addURLPatternHost(p, requireSlash: true, to: &hosts, hasEntity: &hasEntity) { allUrls = true; break }
+                if !allUrls {
+                    for p in script.includes where !addURLPatternHost(p, requireSlash: false, to: &hosts, hasEntity: &hasEntity) { allUrls = true; break }
+                }
+            }
+        }
+
+        let bits = allUrls ? "" : encodeBloomBase64(hosts)
+        let manifestSig = extraManifest.map { "\($0.revisionToken):\(standaloneTinyShield ? 1 : 0)" } ?? ""
+        let version = DigestSupport.sha256Hex("\(allUrls ? 1 : 0)|\(hasEntity ? 1 : 0)|\(manifestSig)|\(bits)|\(sigParts.joined(separator: ","))")
+        return (version, ["active": true, "allUrls": allUrls, "hasEntity": hasEntity, "bits": bits, "k": bloomK, "version": version])
+    }
+
+    @MainActor
+    private static func blockingSnapshotPayload(manager: ProtobufDataManager, engineTimestamp: Int64) -> [String: Any] {
+        let cosmetic = CosmeticFilteringPreference.sites()
+        return [
+            "paused": BlockingPauseStore.isPaused(.filters),
+            "disabledSites": filterDisabledSites(from: manager),
+            "cosmeticGlobal": CosmeticFilteringPreference.isEnabled(),
+            "cosmeticOnlySelected": cosmetic.onlySelectedSites,
+            "cosmeticSelected": cosmetic.selectedSites ?? [],
+            "cosmeticExcluded": cosmetic.excludedSites,
+            "engineTimestamp": engineTimestamp
+        ]
+    }
+
+    @MainActor
+    private static func dynamicScriptsStatePayload(
+        manager: ProtobufDataManager,
+        knownUserScriptsIndexVersion: String? = nil
+    ) -> [String: Any] {
         let userScripts: [UserScript]
         if BlockingPauseStore.isPaused(.userScripts) {
             userScripts = []
@@ -1844,8 +1992,13 @@ public enum WebExtensionRequestHandler {
         ).sorted()
         let filtersPaused = BlockingPauseStore.isPaused(.filters)
         let warmDisabledHosts = Set((manager.disabledSites + manager.filterDisabledSites).compactMap(DisabledSitesNormalizer.normalizedDomain)).sorted()
+        let usIndex = userScriptsHostIndexPayload(userScripts: userScripts, manager: manager)
+        let usIndexPayload: [String: Any] = knownUserScriptsIndexVersion == usIndex.version
+            ? ["unchanged": true, "version": usIndex.version]
+            : usIndex.payload
         return [
             "ok": true, "userScriptsActive": userScripts.contains(where: \.isEnabled),
+            "userScriptsIndex": usIndexPayload,
             "redirectGuardActive": redirectGuardActive, "redirectGuardOnlySelected": redirectGuardOnlySelected,
             "redirectGuardAllowedHosts": redirectGuardAllowedHosts, "redirectGuardExcludedHosts": redirectGuardExcludedHosts,
             "zapperActive": !activeZapperHosts.isEmpty, "zapperHosts": activeZapperHosts, "zapperPaused": zapperPaused,
@@ -1854,14 +2007,20 @@ public enum WebExtensionRequestHandler {
         ]
     }
 
-    private static func handleGetDynamicScriptsState(context: NSExtensionContext) {
-        Task { @MainActor in reply(context, dynamicScriptsStatePayload(manager: await freshDataManager()).mapValues { Optional($0) }) }
+    private static func handleGetDynamicScriptsState(message: [String: Any?], context: NSExtensionContext) {
+        let knownIndexVersion = message["knownUserScriptsIndexVersion"] as? String
+        Task { @MainActor in
+            reply(context, dynamicScriptsStatePayload(manager: await freshDataManager(), knownUserScriptsIndexVersion: knownIndexVersion).mapValues { Optional($0) })
+        }
     }
 
     private static func handleGetExtensionStartupState(message: [String: Any?], context: NSExtensionContext) {
         let knownRPVersion = message["knownRemoveParamVersion"] as? String
         let knownDSVersion = message["knownDisabledSitesVersion"] as? String
         let knownBCVersion = message["knownBlockedCountVersion"] as? String
+        let knownStateDigest = message["knownStateDigest"] as? String
+        let knownEngineTimestamp = (message["knownEngineTimestamp"] as? NSNumber)?.int64Value
+        let knownUserScriptsIndexVersion = message["knownUserScriptsIndexVersion"] as? String
         let includeBlockedCount = message["includeBlockedCount"] as? Bool ?? false
         let rpLimit = message["removeParamLimit"] as? Int ?? 250
         let dsLimit = message["disabledSitesLimit"] as? Int ?? 250
@@ -1871,19 +2030,55 @@ public enum WebExtensionRequestHandler {
             let manager = await freshDataManager()
             let filtersPaused = BlockingPauseStore.isPaused(.filters)
             let bcEnabled = manager.isBlockedRequestCountEnabled && !filtersPaused
-            let dnrPayloads = await Task.detached(priority: .userInitiated) {
+            let engineTimestamp = FilterEngineStore.currentTimestamp(groupIdentifier: groupIdentifier)
+            let dnrTask = Task.detached(priority: .userInitiated) {
                 (
                     removeParam: dnrSlicePayload(disabledSites: false, paused: filtersPaused, groupIdentifier: groupIdentifier, offset: 0, limit: rpLimit, knownVersion: knownRPVersion),
                     disabledSites: dnrSlicePayload(disabledSites: true, paused: filtersPaused, groupIdentifier: groupIdentifier, offset: 0, limit: dsLimit, knownVersion: knownDSVersion),
-                    blockedCount: includeBlockedCount ? RemoveParamDNRRuleGenerator.loadBlockedCountRulesPayload(groupIdentifier: groupIdentifier, enabled: bcEnabled, offset: 0, limit: bcLimit, knownVersion: knownBCVersion) : nil
+                    blockedCount: includeBlockedCount ? RemoveParamDNRRuleGenerator.loadBlockedCountRulesPayload(groupIdentifier: groupIdentifier, enabled: bcEnabled, offset: 0, limit: bcLimit, knownVersion: knownBCVersion) : nil,
+                    searchRedirects: filtersPaused ? [] : RegexRedirectPreference.safariAddressBarRedirectEntries(groupIdentifier: groupIdentifier)
                 )
-            }.value
+            }
+            let dynamicScripts = dynamicScriptsStatePayload(manager: manager, knownUserScriptsIndexVersion: knownUserScriptsIndexVersion)
+            let noAutoplay = noAutoplayStatePayload(for: "", manager: manager)
+            let gpcEnabled = manager.isGlobalPrivacyControlEnabled && !ProtobufDataManager.safariHasGlobalPrivacyControl
+            let blockingSnapshot = blockingSnapshotPayload(manager: manager, engineTimestamp: engineTimestamp)
+            let dnrPayloads = await dnrTask.value
+
+            let usVer = (dynamicScripts["userScriptsIndex"] as? [String: Any])?["version"] as? String ?? ""
+            var dynKey = dynamicScripts
+            dynKey["userScriptsIndex"] = usVer
+            let stateDigest = DigestSupport.sha256Hex(
+                (try? JSONSerialization.data(withJSONObject: [
+                    dynKey, blockingSnapshot, noAutoplay["active"] as? Bool == true, gpcEnabled,
+                    dnrPayloads.removeParam["version"] as? String ?? "",
+                    dnrPayloads.disabledSites["version"] as? String ?? "",
+                    (dnrPayloads.blockedCount?["enabled"] as? Bool == true ? "1:" : "0:") + (dnrPayloads.blockedCount?["version"] as? String ?? ""),
+                    dnrPayloads.searchRedirects
+                ], options: [.sortedKeys])) ?? Data()
+            )
+            if let knownStateDigest, knownStateDigest == stateDigest {
+                reply(context, ["ok": true, "unchanged": true, "stateDigest": stateDigest])
+                return
+            }
+
+            let engineHostIndex: [String: Any] = if engineTimestamp > 0, knownEngineTimestamp == engineTimestamp {
+                ["unchanged": true, "engineTimestamp": engineTimestamp]
+            } else if let (ts, index) = FilterEngineStore.hostIndex(groupIdentifier: groupIdentifier) {
+                index.merging(["engineTimestamp": ts]) { _, new in new }
+            } else {
+                ["unavailable": true, "engineTimestamp": 0]
+            }
+
             var result: [String: Any?] = [
-                "ok": true, "dynamicScripts": dynamicScriptsStatePayload(manager: manager),
-                "noAutoplay": noAutoplayStatePayload(for: "", manager: manager),
-                "globalPrivacyControl": ["enabled": manager.isGlobalPrivacyControlEnabled && !ProtobufDataManager.safariHasGlobalPrivacyControl],
+                "ok": true, "stateDigest": stateDigest,
+                "dynamicScripts": dynamicScripts,
+                "blockingSnapshot": blockingSnapshot,
+                "engineHostIndex": engineHostIndex,
+                "noAutoplay": noAutoplay,
+                "globalPrivacyControl": ["enabled": gpcEnabled],
                 "removeParamDNR": dnrPayloads.removeParam, "disabledSitesDNR": dnrPayloads.disabledSites,
-                "searchRedirects": filtersPaused ? [] : RegexRedirectPreference.safariAddressBarRedirectEntries(groupIdentifier: groupIdentifier),
+                "searchRedirects": dnrPayloads.searchRedirects,
             ]
             if let bcPayload = dnrPayloads.blockedCount { result["blockedCountDNR"] = bcPayload }
             reply(context, result)

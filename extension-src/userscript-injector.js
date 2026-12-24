@@ -1325,7 +1325,7 @@ if (!window.wBlockUserscriptInjectorHasRun) {
                     return;
                 }
                 const scripts = cache.scripts.filter(s => this.isWarmStartEligible(s)).slice(0, WBLOCK_WARM_START_MAX_SCRIPTS).map(script => {
-                    const { storageBridgeId, menuBridgeId, xhrBridgeId, portBridgeId, storageSnapshot, __wblockWarmStart, ...cached } = script;
+                    const { storageBridgeId, menuBridgeId, xhrBridgeId, portBridgeId, storageSnapshot, __wblockWarmStart, __wblockFreshValidated, ...cached } = script;
                     return { ...cached, __wblockWarmStart: true };
                 });
                 if (scripts.length) {
@@ -1402,7 +1402,7 @@ if (!window.wBlockUserscriptInjectorHasRun) {
                     if (parts.length >= WBLOCK_WARM_START_MAX_SCRIPTS) break;
                     let part;
                     if (this.isWarmStartEligible(script)) {
-                        const { storageBridgeId, menuBridgeId, xhrBridgeId, portBridgeId, storageSnapshot, disabledHosts, allowedHosts, __wblockWarmStart, ...cached } = script;
+                        const { storageBridgeId, menuBridgeId, xhrBridgeId, portBridgeId, storageSnapshot, disabledHosts, allowedHosts, __wblockWarmStart, __wblockFreshValidated, ...cached } = script;
                         part = JSON.stringify(cached);
                     } else if (script?.sourceURL === WBLOCK_DARK_READER_URL && script.isEnabled && script.storageSnapshot) {
                         part = JSON.stringify({ sourceURL: script.sourceURL, isEnabled: true, matches: script.matches, followsSystem: this.darkReaderFollowsSystem(script) });
@@ -1432,6 +1432,9 @@ if (!window.wBlockUserscriptInjectorHasRun) {
                     if (response?.error) throw new Error(response.error);
                     const scripts = response?.userScripts || [];
                     this.persistWarmStartScripts(scripts);
+                    if (response?.validated === true) {
+                        for (const s of scripts) if (s && typeof s === 'object') s.__wblockFreshValidated = true;
+                    }
                     if (!scripts.some(s => s?.sourceURL === WBLOCK_DARK_READER_URL)) this.removeDarkReaderGuard();
                     this.enableReturnYouTubeDislikePrefetch(scripts);
                     this.injectUserScripts(scripts, generation);
@@ -1545,7 +1548,7 @@ if (!window.wBlockUserscriptInjectorHasRun) {
         }
 
         prefetchScriptValidation(script) {
-            if (!script?.id || script.__wblockWarmStart === true || (script.kind !== 'style' && !this.shouldRunScript(script))) return;
+            if (!script?.id || script.__wblockWarmStart === true || script.__wblockFreshValidated === true || (script.kind !== 'style' && !this.shouldRunScript(script))) return;
             if (!Number.isSafeInteger(script.payloadRevision) || script.payloadRevision < 0) return;
             const executionKey = this.scriptExecutionKey(script);
             if (this.injectedScripts.has(executionKey)) return;
@@ -1559,6 +1562,7 @@ if (!window.wBlockUserscriptInjectorHasRun) {
 
         async validateScriptForExecution(script, generation) {
             if (!script?.id || !Number.isSafeInteger(script.payloadRevision) || script.payloadRevision < 0) return false;
+            if (script.__wblockFreshValidated === true && script.__wblockWarmStart !== true) return true;
             const executionKey = this.scriptExecutionKey(script);
             let result;
             if (script.__wblockWarmStart === true) {
@@ -1592,7 +1596,9 @@ if (!window.wBlockUserscriptInjectorHasRun) {
                 if (this.injectedScripts.has(executionKey) || this.injectingScripts.get(executionKey) === generation) return;
                 this.injectingScripts.set(executionKey, generation);
                 try {
+                    const hadInline = typeof script.content === 'string' && script.content.length > 0;
                     const fullStyle = await this.ensureScriptPayload(script);
+                    if (!hadInline && fullStyle && typeof fullStyle === 'object') fullStyle.__wblockFreshValidated = false;
                     if (generation !== this.documentStartRequestGeneration) return;
                     const css = typeof fullStyle.content === 'string' ? fullStyle.content : '';
                     if (css.length > 0) {
@@ -1609,6 +1615,7 @@ if (!window.wBlockUserscriptInjectorHasRun) {
             }
 
             if (!this.shouldRunScript(script)) {
+                delete script.__wblockFreshValidated;
                 if (!this.pendingScripts.some(s => s.name === script.name)) {
                     this.pendingScripts.push(script);
                     this.setupDocumentEventListeners();
@@ -1620,15 +1627,19 @@ if (!window.wBlockUserscriptInjectorHasRun) {
             const warmStart = script.__wblockWarmStart === true;
             if (warmStart) {
                 delete script.storageBridgeId; delete script.menuBridgeId; delete script.xhrBridgeId;
-                delete script.portBridgeId; delete script.storageSnapshot;
+                delete script.portBridgeId; delete script.storageSnapshot; delete script.__wblockFreshValidated;
             }
             try {
+                let yieldedIdle = false;
                 if (script.runAt === 'document-idle' && typeof requestIdleCallback === 'function') {
+                    yieldedIdle = true;
                     await new Promise(resolve => requestIdleCallback(resolve, { timeout: 1000 }));
                     if (generation !== this.documentStartRequestGeneration) return;
                 }
+                const hadInline = typeof script.content === 'string' && script.content.length > 0;
                 const hydratedScript = await this.ensureScriptPayload(script);
                 const fullScript = warmStart ? hydratedScript : { ...hydratedScript };
+                if (yieldedIdle || !hadInline) fullScript.__wblockFreshValidated = false;
                 if (generation !== this.documentStartRequestGeneration) return;
                 if (warmStart) fullScript.storageSnapshot = {};
                 if (!warmStart && fullScript.id && !fullScript.menuBridgeId) fullScript.menuBridgeId = this.generateSecret('gmmenu');

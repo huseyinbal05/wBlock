@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import vm from "node:vm";
 import { readFileSync } from "node:fs";
 import {
-  BACKGROUND_FILES, createSuite, deferred, makeBackgroundHarness, readRepo, settle, sleep,
+  BACKGROUND_FILES, createSuite, deferred, makeBackgroundHarness, makeBloomB64, readRepo, settle, sleep,
 } from "./helpers/extension-harness.mjs";
 
 const suite = createSuite("background config cache, retention, and frame-style checks");
@@ -1336,6 +1336,71 @@ for (const [label, source] of [["source", canonicalSource], ["bundle", bundleSou
     hadWarmBefore && timedOut?.ok === false
       && !timeoutBg.getRegistered().some((s) => s.id.startsWith("wblock-early-") || s.id.startsWith("wblock-procedural-"))
       && !dnrForcedOnPopup);
+}
+
+// 13. Engine host-presence bitset, ancestor-aware subframe cache key, and persisted lastPingAt.
+{
+  check("golden Bloom vector matches Rust/Swift contract",
+    makeBloomB64(["example.com", "google.*"]) === "AABAAAAAAAIAAAAQAAAAAAgAAAQAAAAAAAAAAQAAAAgAAAAAQAAAIAAAEAAAAIAAAAAABAAAAAAAAAAAAQCAAA==");
+  const engineHostIndex = {
+    engineTimestamp: 500, bits: makeBloomB64(["site.example", "embed.example"]), k: 7, hasEntity: false, hasLabels: false,
+    ancestors: ["anc.example"], ancestorHasEntity: false, ancestorAll: false, regexes: ["^rx[0-9]+\\.example$"], urlNeedles: ["urlhit"], allUrls: false,
+    defaultPayload: { css: [".gen"], styles: [], procedural: [], scriptlets: [["set-constant", "g", "1"]], generichide: false, urlScoped: false, scriptlets_host_wide: true },
+  };
+  for (const [label, filePath] of BACKGROUND_FILES) {
+    const src = readFileSync(filePath, "utf8");
+    const lookups = [];
+    const h = loadBg({
+      source: src,
+      nativeHandler: (m) => {
+        if (m.action === "getExtensionStartupState") {
+          return {
+            ok: true, stateDigest: "d-500",
+            dynamicScripts: { userScriptsActive: false, zapperActive: false, zapperHosts: [], zapperPaused: false, hasAnyZapperHostState: false },
+            blockingSnapshot: { paused: false, disabledSites: ["off.example"], cosmeticGlobal: true, cosmeticOnlySelected: false, cosmeticSelected: [], cosmeticExcluded: ["nocos.example"], engineTimestamp: 500 },
+            engineHostIndex, noAutoplay: { active: false }, globalPrivacyControl: { enabled: false },
+            removeParamDNR: { ok: true, version: "v1", count: 0, rules: [], unchanged: true, ruleIdBase: 1500000, ruleIdLimit: 1650000 },
+          };
+        }
+        if (m.payload?.url) {
+          if (m.payload.url !== WARMUP_URL) lookups.push({ url: m.payload.url, topUrl: m.payload.topUrl });
+          return { payload: makeConfig(["#site"], 500, [], [["set-constant", "s", "1"]], { urlScoped: false, cosmeticFiltering: true, disabled: false, paused: false }) };
+        }
+        return undefined;
+      },
+    });
+    await settle(25);
+    await h.onMessage({ type: "InitContentScript" }, topFrameSender("https://clean.example/"));
+    const offRes = await h.onMessage({ type: "InitContentScript" }, topFrameSender("https://off.example/"));
+    await h.onMessage({ type: "InitContentScript" }, topFrameSender("https://nocos.example/"));
+    const missOk = lookups.length === 0 && offRes?.disabled === true && hasCss(h, ".gen")
+      && h.executed.some((e) => e.args?.[0]?.some((c) => c[0] === "set-constant" && c[1] === "g"));
+
+    await h.onMessage({ type: "InitContentScript" }, topFrameSender("https://site.example/"));
+    await h.onMessage({ type: "InitContentScript" }, topFrameSender("https://rx42.example/"));
+    await h.onMessage({ type: "InitContentScript" }, topFrameSender("https://clean.example/UrlHit"));
+    await h.onMessage({ type: "InitContentScript" }, frameSender("https://embed.example/frame", "https://news-a.example/"));
+    await h.onMessage({ type: "InitContentScript" }, frameSender("https://embed.example/frame", "https://news-b.example/"));
+    await h.onMessage({ type: "InitContentScript" }, frameSender("about:blank", "https://site.example/", 3, { origin: "https://site.example" }));
+    await h.onMessage({ type: "InitContentScript" }, frameSender("https://embed.example/frame", "https://anc.example/"));
+    check(`[${label}] engine host bitset skips misses, hits regex/url/ancestor, and shares subframe cache`,
+      missOk && lookups.length === 5);
+
+    let pings = 0, nowMs = 1_700_000_000_000;
+    const FakeDate = Object.assign((...a) => (a.length ? new Date(...a) : new Date(nowMs)), { now: () => nowMs });
+    const first = loadBg({ source: src, DateImpl: FakeDate, nativeHandler: (m) => (m.action === "maybeUpdateUserScripts" || m.action === "maybeStageFilterUpdates") ? (pings += 1, { updated: 0, staged: 0 }) : undefined });
+    await settle(20);
+    first.events.onTabUpdated.emit(7, { status: "complete" }, { id: 7, url: "https://a.example/" });
+    await settle(20);
+    const afterFirst = pings;
+    nowMs += 35_000;
+    const woken = loadBg({ source: src, DateImpl: FakeDate, storage: first.storage, nativeHandler: (m) => (m.action === "maybeUpdateUserScripts" || m.action === "maybeStageFilterUpdates") ? (pings += 1, { updated: 0, staged: 0 }) : undefined });
+    await settle(20);
+    woken.events.onTabUpdated.emit(8, { status: "complete" }, { id: 8, url: "https://b.example/" });
+    await settle(20);
+    check(`[${label}] persisted lastPingAt survives cold wake without re-firing maintenance XPCs`,
+      afterFirst === 2 && pings === 2 && Object.keys(woken.storage["wblock.maintenancePingAt.v1"] || {}).length === 2);
+  }
 }
 
 suite.finish();

@@ -1232,6 +1232,37 @@ struct UserScriptsSuite {
             let twitchResp = await send(["action": "getUserScripts", "url": "https://www.twitch.tv/test", "isTopFrame": true, "includeContent": true])
             let twitchDesc = (twitchResp["userScripts"] as? [[String: Any]] ?? []).first { $0["id"] as? String == vaftLike.id.uuidString }
             expectEqual(twitchDesc?["injectInto"] as? String, "page", "@grant none promotes auto to page world (#1274)")
+            expectEqual(twitchResp["validated"] as? Bool, true, "fresh getUserScripts reply sets validated=true")
+
+            // Host-presence bitset + startup digest fast paths
+            WebExtensionRequestHandler.dataManagerOverrideForTesting = appData
+            defer { WebExtensionRequestHandler.dataManagerOverrideForTesting = nil }
+            let dynWild = await send(["action": "getDynamicScriptsState"])
+            let wildIdx = dynWild["userScriptsIndex"] as? [String: Any]
+            expect(wildIdx?["active"] as? Bool == true && wildIdx?["allUrls"] as? Bool == true, "wildcard scriptA produces allUrls bitset index")
+            await app.setUserScript(scriptA, isEnabled: false)
+            await ext.refreshFromDiskForExecution()
+            let dyn = await send(["action": "getDynamicScriptsState"])
+            let usIdx = dyn["userScriptsIndex"] as? [String: Any]
+            expect(usIdx?["active"] as? Bool == true && usIdx?["allUrls"] as? Bool == false && !(usIdx?["bits"] as? String ?? "").isEmpty, "scoped userscripts produce non-allUrls bitset index")
+            if let ver = usIdx?["version"] as? String {
+                let dynUnchanged = await send(["action": "getDynamicScriptsState", "knownUserScriptsIndexVersion": ver])
+                let idx2 = dynUnchanged["userScriptsIndex"] as? [String: Any]
+                expect(idx2?["unchanged"] as? Bool == true, "matching knownUserScriptsIndexVersion omits bitset bytes")
+            }
+            let startup = await send(["action": "getExtensionStartupState"])
+            expect(startup["blockingSnapshot"] != nil && startup["engineHostIndex"] != nil, "getExtensionStartupState emits blockingSnapshot and engineHostIndex")
+            if let digest = startup["stateDigest"] as? String {
+                let startupUnchanged = await send(["action": "getExtensionStartupState", "knownStateDigest": digest])
+                expectEqual(startupUnchanged["unchanged"] as? Bool, true, "matching knownStateDigest returns unchanged=true")
+            }
+
+            let goldenUS = makeLocalUS("Golden Bloom Probe", content: "// ==UserScript==\n// @name Golden Bloom Probe\n// @match *://example.com/*\n// @match *://google.tld/*\n// ==/UserScript==\nvoid 0;", enabled: true)
+            _ = await appData.replaceUserScripts([goldenUS])
+            await ext.refreshFromDiskForExecution()
+            let goldenIdx = (await send(["action": "getDynamicScriptsState"]))["userScriptsIndex"] as? [String: Any]
+            expectEqual(goldenIdx?["bits"] as? String, "AABAAAAAAAIAAAAQAAAAAAgAAAQAAAAAAAAAAQAAAAgAAAAAQAAAIAAAEAAAAIAAAAAABAAAAAAAAAAAAQCAAA==", "Swift Bloom vector matches Rust/JS")
+            expectEqual(goldenIdx?["hasEntity"] as? Bool, true, "tld match sets hasEntity=true")
         }
     }
 }

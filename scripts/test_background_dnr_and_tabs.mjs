@@ -1024,4 +1024,53 @@ for (const [label, source] of [["extension-src", canonicalSource], ["bundle", bu
       && byTab.get(12) === "https://kagi.com/search?q=hello+world");
 }
 
+// 11. Periodic 30s/60s checks coalesce into 1 getExtensionStartupState call when combined startup is supported.
+for (const [label, filePath] of BACKGROUND_FILES) {
+  await withMockEnv(async (env) => {
+    let digest = "digest-1", usActive = false;
+    const h = makeBackgroundHarness({
+      source: readFileSync(filePath, "utf8"), dynamicRules: [mkAllow(1500000)],
+      storage: {
+        "wblock.zapperHasRules.v1": false,
+        wblockRemoveParamDNRVersion: { version: "rp-combo", count: 1, ruleIDs: "1500000,1500000", countVersion: "false:", countCount: 0, countIDs: "", runtimeKey: "30000:18.4", installedRedirects: 0 },
+        wblockRedirectDNRStatusReportV2: { version: "rp-combo", installedRedirects: 0, hostAccess: true, privateAccess: false, at: env.getNow() },
+      },
+      nativeHandler: (m) => {
+        if (m.action === "getExtensionStartupState") {
+          if (m.knownStateDigest === digest) return { ok: true, unchanged: true, stateDigest: digest };
+          return mkStartupResp({
+            stateDigest: digest,
+            dynamicScripts: { userScriptsActive: usActive, zapperActive: false, zapperHosts: [], zapperPaused: false, hasAnyZapperHostState: false },
+          });
+        }
+        return undefined;
+      },
+    });
+    await settle(25);
+    h.resetCounters();
+    env.advanceMs(35_000);
+    await h.onMessage({ action: "getUserScriptRequestPolicy" }, { tab: { id: 1 }, frameId: 0, url: "https://example.com/" });
+    await settle(20);
+    const unchangedPollOk = h.nativeMessages.length === 1 && h.nativeMessages[0].action === "getExtensionStartupState"
+      && h.nativeMessages[0].knownStateDigest === "digest-1" && h.dnrUpdates.length === 0;
+
+    digest = "digest-2"; usActive = true;
+    h.resetCounters();
+    env.advanceMs(35_000);
+    await h.onMessage({ action: "getUserScriptRequestPolicy" }, { tab: { id: 1 }, frameId: 0, url: "https://example.com/" });
+    await settle(20);
+    const changedPollOk = h.nativeMessages.length === 1 && h.nativeMessages[0].action === "getExtensionStartupState"
+      && h.getRegistered().some((s) => s.id === "wblock-userscripts");
+
+    h.resetCounters();
+    env.advanceMs(2_500);
+    h.events.onWindowFocusChanged.emit(1);
+    await settle(20);
+    check(`[${label}] periodic & window-focus checks coalesce into 1 getExtensionStartupState and apply changes`,
+      unchangedPollOk && changedPollOk
+        && h.nativeMessages.length === 1 && h.nativeMessages[0].action === "getExtensionStartupState"
+        && h.nativeMessages[0].knownStateDigest === "digest-2");
+  });
+}
+
 suite.finish();

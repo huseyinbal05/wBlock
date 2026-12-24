@@ -248,6 +248,13 @@ public enum WBEngine {
             defer { wbe_string_free(json) }
             return Data(bytes: json, count: strlen(json))
         }
+
+        /// Compact host-presence index JSON for skipping frames with zero runtime rules.
+        public func hostIndex() throws -> Data {
+            guard let json = wbe_engine_host_index(handle) else { throw EngineError.last() }
+            defer { wbe_string_free(json) }
+            return Data(bytes: json, count: strlen(json))
+        }
     }
 
     /// The registrable domain (eTLD+1) of `host`, or nil for a public suffix.

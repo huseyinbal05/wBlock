@@ -1098,7 +1098,7 @@ public class UserScriptManager: ObservableObject {
 
     nonisolated private static let defaultScriptsDirectoryPaths: [String] = defaultScriptsDirectoryURLs.map(\.path)
 
-    nonisolated private static func scriptsDirectoryURLs() -> [URL] {
+    nonisolated static func scriptsDirectoryURLs() -> [URL] {
         #if DEBUG
         if let scriptsDirectoryOverrideForTesting { return [scriptsDirectoryOverrideForTesting] }
         #endif

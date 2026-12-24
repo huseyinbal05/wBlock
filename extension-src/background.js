@@ -59,6 +59,16 @@
       hydrated = true;
     };
     return {
+      has(url) {
+        const target = warmOriginFromUrl(url, prefix);
+        return Boolean(target && hydrated && entries.has(target.id));
+      },
+      hydrate() {
+        if (hydrated) return queue;
+        pendingOps += 1;
+        queue = queue.then(() => hydrate()).catch(() => {}).finally(() => { pendingOps -= 1; });
+        return queue;
+      },
       sync(url, js) {
         if (typeof browser.scripting?.registerContentScripts !== 'function') return null;
         const target = warmOriginFromUrl(url, prefix);
@@ -143,6 +153,16 @@
     warmProceduralRegistry.sync(url, Array.isArray(isolatedFilters) && isolatedFilters.length > 0 ? ['procedural.js'] : []);
   };
   const clearWarmProcedural = () => warmProceduralRegistry.clear();
+  const WARM_USERSCRIPT_PREFIX = 'wblock-userscript-';
+  const warmUserscriptRegistry = createWarmOriginRegistry({
+    prefix: WARM_USERSCRIPT_PREFIX,
+    limit: 64,
+    registerSpec: (id, match, js) => registerWithFallbacks(
+      { id, matches: [match], excludeMatches: CLOUDFLARE_CHALLENGE_EXCLUDES, js, runAt: 'document_start', allFrames: true, persistAcrossSessions: false },
+      [{ matchAboutBlank: true, matchOriginAsFallback: true }, { matchAboutBlank: true }, {}]
+    )
+  });
+  const clearWarmUserscripts = () => warmUserscriptRegistry.clear();
   const clearWarmCaches = () => { void clearWarmScriptlets(); void clearWarmProcedural(); };
   const httpOrigin = value => {
     if (typeof value !== 'string') return null;
@@ -481,8 +501,102 @@
   };
   const USERSCRIPTS_ACTIVE_CACHE_KEY = "wblock.userScriptsActive.v1";
   const WARM_FILTER_STATE_CACHE_KEY = "wblock.warmFilterState.v1";
+  const MAINTENANCE_PING_STORAGE_KEY = "wblock.maintenancePingAt.v1";
   let lastPersistedUserScriptsActive = null;
   let lastPersistedWarmFilterStateKey = null;
+  let persistedPingTimes = {};
+  let engineHostIndex = null;
+  let userScriptsHostIndex = null;
+  let blockingSnapshot = null;
+  let blockingSnapshotAt = 0;
+  let lastKnownStateDigest = null;
+  let supportsCombinedStartupState = null;
+  let startupStateInFlight = null;
+  let lastPeriodicStateSync = 0;
+  const base64ToUint8Array = base64 => {
+    const binary = atob(base64), bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  };
+  const decodeBloomBits = base64 => {
+    if (!base64) return null;
+    try { return base64ToUint8Array(base64); } catch { return null; }
+  };
+  // Bloom contract shared by runtime.rs, WebExtensionRequestHandler.swift, and background.js (FNV-1a double-hash, k=7).
+  const bloomTest = (bytes, k, key) => {
+    if (!bytes?.length || !key) return false;
+    const bitCount = bytes.length * 8;
+    let h1 = 2166136261 >>> 0, h2 = 33554467 >>> 0;
+    for (let i = 0; i < key.length; i += 1) {
+      const b = key.charCodeAt(i) & 0xff;
+      h1 = Math.imul(h1 ^ b, 16777619) >>> 0;
+      h2 = Math.imul(h2 ^ b, 2246822519) >>> 0;
+    }
+    h2 = (h2 | 1) >>> 0;
+    for (let i = 0; i < k; i += 1) {
+      const bit = ((h1 + Math.imul(i, h2)) >>> 0) % bitCount;
+      if ((bytes[bit >> 3] & (1 << (bit & 7))) === 0) return false;
+    }
+    return true;
+  };
+  const eachHostProbe = (host, hasEntity, hasLabels, pred) => {
+    if (!host) return false;
+    const labels = host.split(".");
+    if (hasEntity && labels.length > 8) return true;
+    for (let i = 0; i < labels.length; i += 1) if (pred(labels.slice(i).join("."))) return true;
+    if (hasEntity) {
+      for (let i = 0; i + 1 < labels.length; i += 1)
+        for (let j = i + 1; j < labels.length; j += 1)
+          if (pred(`${labels.slice(i, j).join(".")}.*`)) return true;
+    }
+    if (hasLabels) for (const l of labels) if (pred(`|${l}`)) return true;
+    return false;
+  };
+  const parseEngineHostIndex = raw => {
+    if (!raw || typeof raw !== "object") return null;
+    if (raw.unavailable) return { unavailable: true, engineTimestamp: raw.engineTimestamp || 0 };
+    if (typeof raw.k !== "number") return null;
+    const compiledRegexes = [];
+    let regexFallbackAll = false;
+    for (const pat of raw.regexes || []) {
+      try { compiledRegexes.push(new RegExp(pat)); }
+      catch (_) { regexFallbackAll = true; break; }
+    }
+    return {
+      ...raw,
+      unavailable: false,
+      bitsBytes: decodeBloomBits(raw.bits),
+      ancestorsSet: new Set(raw.ancestors || []),
+      compiledRegexes,
+      regexFallbackAll
+    };
+  };
+  const applyBlockingSnapshot = snap => {
+    if (typeof snap?.paused !== "boolean") return;
+    blockingSnapshot = { cosmeticGlobal: true, ...snap };
+    blockingSnapshotAt = Date.now();
+  };
+  const applyHostIndexes = ({ engineIndex, userScriptsIndex } = {}) => {
+    if (engineIndex && !engineIndex.unchanged) {
+      const parsed = parseEngineHostIndex(engineIndex);
+      if (parsed) {
+        if (parsed.engineTimestamp > 0 && parsed.engineTimestamp !== engineTimestamp) {
+          cache.clear();
+          configValidatedAt.clear();
+          clearWarmCaches();
+          engineTimestamp = parsed.engineTimestamp;
+        }
+        engineHostIndex = parsed;
+      }
+    }
+    if (userScriptsIndex && !userScriptsIndex.unchanged && typeof userScriptsIndex.version === "string") {
+      if (userScriptsHostIndex && userScriptsHostIndex.version !== userScriptsIndex.version) {
+        void clearWarmUserscripts();
+        prefetchedUserScripts.clear();
+      }
+      userScriptsHostIndex = { k: 7, ...userScriptsIndex, bitsBytes: decodeBloomBits(userScriptsIndex.bits) };
+    }
+  };
   const PERSISTED_CONFIG_CACHE_SCHEMA_VERSION = 2;
   const RETIRED_STORAGE_KEYS = ["wblockConfigCacheV1", "wblockConfigCacheV2", "wblockRedirectDNRStatusReport"];
   const PERSISTED_CONFIG_CACHE_LIMIT = 40;
@@ -514,7 +628,7 @@
     for (const key of RETIRED_STORAGE_KEYS) browser.storage.local.remove(key).catch(() => {});
     try {
       const [stored, persisted] = await Promise.all([
-        browser.storage.local.get([USERSCRIPTS_ACTIVE_CACHE_KEY, WARM_FILTER_STATE_CACHE_KEY]).catch(() => ({})),
+        browser.storage.local.get([USERSCRIPTS_ACTIVE_CACHE_KEY, WARM_FILTER_STATE_CACHE_KEY, MAINTENANCE_PING_STORAGE_KEY]).catch(() => ({})),
         withIDBStore(CONFIG_CACHE_DB_NAME, CONFIG_CACHE_STORE, "readonly", s => s.get(CONFIG_CACHE_RECORD_KEY), m => m.get(CONFIG_CACHE_RECORD_KEY)).catch(() => null)
       ]);
       if (lastPersistedUserScriptsActive === null && typeof stored?.[USERSCRIPTS_ACTIVE_CACHE_KEY] === "boolean") {
@@ -522,6 +636,11 @@
       }
       if (lastPersistedWarmFilterStateKey === null && typeof stored?.[WARM_FILTER_STATE_CACHE_KEY] === "string") {
         lastPersistedWarmFilterStateKey = stored[WARM_FILTER_STATE_CACHE_KEY];
+      }
+      if (stored?.[MAINTENANCE_PING_STORAGE_KEY] && typeof stored[MAINTENANCE_PING_STORAGE_KEY] === "object") {
+        for (const [k, v] of Object.entries(stored[MAINTENANCE_PING_STORAGE_KEY])) {
+          if (typeof v === "number" && Number.isFinite(v) && v > 0 && !(k in persistedPingTimes)) persistedPingTimes[k] = v;
+        }
       }
       if (generation !== configurationGeneration) return;
       if (persisted && persisted.schemaVersion !== PERSISTED_CONFIG_CACHE_SCHEMA_VERSION) {
@@ -575,6 +694,9 @@
     configValidatedAt.clear();
     recentNativeReads.clear();
     recentHostBlockingState.clear();
+    blockingSnapshot = null;
+    blockingSnapshotAt = 0;
+    lastKnownStateDigest = null;
   };
   const recordHostBlockingState = (url, disabled, paused) => {
     if (typeof url !== "string" || url === NATIVE_WARMUP_URL || !/^https?:\/\//i.test(url)) return;
@@ -702,6 +824,8 @@
         dynamicMutationEpoch += 1;
         forgetRecentNativeState();
         if (action === "wblock:userscriptsChanged") {
+          prefetchedUserScripts.clear();
+          void clearWarmUserscripts();
           clearDocumentStartSessionCache();
           void syncDynamicContentScripts(true);
         } else if (action === "wblock:zapperRulesChanged") {
@@ -727,6 +851,78 @@
   const hostKey = (url, topUrl) => {
     const host = /^https?:\/\//i.test(url) && hostOf(url);
     return host && cacheKey(host, topUrl);
+  };
+  const prefetchedUserScripts = new Map();
+  const clearTabUserScriptPrefetches = tabId => {
+    const prefix = `${tabId}:`;
+    for (const key of prefetchedUserScripts.keys()) if (key.startsWith(prefix)) prefetchedUserScripts.delete(key);
+  };
+  const hostMatchesSnapshotList = (host, list) => {
+    if (!host || !Array.isArray(list) || list.length === 0) return false;
+    for (const raw of list) {
+      const entry = normalizeSiteDisabledHost(raw);
+      if (!entry) continue;
+      if (entry.endsWith(".*")) {
+        const prefix = entry.slice(0, -2);
+        if (prefix && (host.startsWith(`${prefix}.`) || host.includes(`.${prefix}.`))) return null;
+        continue;
+      }
+      if (host === entry || host.endsWith(`.${entry}`)) return true;
+    }
+    return false;
+  };
+  const evalCosmeticEnabled = (host, snap) => {
+    if (!snap) return null;
+    if (!snap.cosmeticGlobal || snap.cosmeticOnlySelected) return hostMatchesSnapshotList(host, snap.cosmeticSelected);
+    const ex = hostMatchesSnapshotList(host, snap.cosmeticExcluded);
+    return ex === null ? null : !ex;
+  };
+  const hasAncestorRule = (topUrl, idx = engineHostIndex) => {
+    if (!topUrl || !idx) return false;
+    if (idx.ancestorAll) return true;
+    if (!idx.ancestorsSet || idx.ancestorsSet.size === 0) return false;
+    const topHost = normalizeSiteDisabledHost(hostOf(topUrl));
+    if (!topHost) return true;
+    return eachHostProbe(topHost, idx.ancestorHasEntity, false, k => idx.ancestorsSet.has(k));
+  };
+  const mightMatchEngine = (url, topUrl, idx) => {
+    if (!idx || idx.unavailable || idx.allUrls || idx.regexFallbackAll) return true;
+    const host = normalizeSiteDisabledHost(hostOf(url));
+    if (!host) return true;
+    if (eachHostProbe(host, idx.hasEntity, idx.hasLabels, k => bloomTest(idx.bitsBytes, idx.k, k))) return true;
+    if (topUrl && hasAncestorRule(topUrl, idx)) return true;
+    if (idx.compiledRegexes?.some(re => re.test(host))) return true;
+    if (idx.urlNeedles?.length > 0) {
+      const lowerUrl = url.toLowerCase();
+      if (idx.urlNeedles.some(needle => lowerUrl.includes(needle))) return true;
+    }
+    return false;
+  };
+  const mightMatchUserScripts = url => {
+    if (!url || !/^https?:\/\//i.test(url) || isCloudflareChallengeURL(url)) return false;
+    if (userScriptsActiveState === false) return false;
+    if (!userScriptsHostIndex) return userScriptsActiveState === true || lastPersistedUserScriptsActive === true;
+    if (!userScriptsHostIndex.active) return false;
+    if (userScriptsHostIndex.allUrls) return true;
+    const host = normalizeSiteDisabledHost(hostOf(url));
+    if (!host) return true;
+    return eachHostProbe(host, userScriptsHostIndex.hasEntity, false, k => bloomTest(userScriptsHostIndex.bitsBytes, userScriptsHostIndex.k, k));
+  };
+  const effectiveCacheTopUrl = topUrl => {
+    if (!topUrl) return undefined;
+    if (blockingSnapshot && engineHostIndex && !engineHostIndex.unavailable) {
+      return hasAncestorRule(topUrl, engineHostIndex) ? topUrl : undefined;
+    }
+    return topUrl;
+  };
+  const isSnapshotFresh = () => Boolean(blockingSnapshot && Date.now() - blockingSnapshotAt < FEATURE_SYNC_REVALIDATE_INTERVAL_MS);
+  const snapshotBlockingStateForHost = host => {
+    if (!isSnapshotFresh()) return null;
+    if (blockingSnapshot.paused) return { disabled: false, paused: true };
+    const normalized = normalizeSiteDisabledHost(host);
+    const disabled = hostMatchesSnapshotList(normalized, blockingSnapshot.disabledSites);
+    if (disabled === null) return null;
+    return { disabled, paused: false };
   };
   const requestConfiguration = async (request, url, topUrl) => {
     if (typeof url === "string" && url !== NATIVE_WARMUP_URL && /^https?:\/\//i.test(url)) realPageNativeRequestStarted = true;
@@ -768,7 +964,8 @@
       engineTimestamp = configuration.engineTimestamp;
     }
     if (url === NATIVE_WARMUP_URL || url.startsWith("wbe-popup-")) return configuration;
-    const key = (configuration.urlScoped === false && hostKey(url, topUrl)) || cacheKey(url, topUrl);
+    const storeTopUrl = effectiveCacheTopUrl(topUrl);
+    const key = (configuration.urlScoped === false && hostKey(url, storeTopUrl)) || cacheKey(url, storeTopUrl);
     if (key.length > CACHE_KEY_MAX_LENGTH) return configuration;
     if (fresh) {
       configValidatedAt.set(key, Date.now());
@@ -832,11 +1029,47 @@
       return requestConfiguration(message, url, topUrl);
     }
     await configCacheHydration;
-    const exact = cacheKey(url, topUrl);
-    const key = cache.has(exact) ? exact : hostKey(url, topUrl);
+    const storeTopUrl = effectiveCacheTopUrl(topUrl);
+    const exact = cacheKey(url, storeTopUrl);
+    const key = cache.has(exact) ? exact : hostKey(url, storeTopUrl);
     const cached = key && cache.get(key);
+    if (isSnapshotFresh()) {
+      const siteHost = normalizeSiteDisabledHost(hostOf(topUrl ?? url));
+      const snapState = snapshotBlockingStateForHost(siteHost);
+      const cosmetic = snapState && !snapState.disabled && !snapState.paused ? evalCosmeticEnabled(siteHost, blockingSnapshot) : null;
+      if (snapState?.paused || snapState?.disabled) {
+        clearWarmCaches();
+        return snapState;
+      }
+      if (cached && cosmetic !== null && (blockingSnapshot.engineTimestamp === 0 || cached.engineTimestamp === blockingSnapshot.engineTimestamp)
+        && !(cosmetic === true && cached.cosmeticFiltering === false)) {
+        cache.delete(key);
+        cache.set(key, cached);
+        return cosmetic === false && cached.cosmeticFiltering !== false
+          ? { ...cached, css: [], styles: [], procedural: [], cosmeticFiltering: false, disabled: false, paused: false }
+          : { ...cached, disabled: false, paused: false };
+      }
+      if (!cached && cosmetic !== null && engineHostIndex && !engineHostIndex.unavailable
+        && engineHostIndex.engineTimestamp === blockingSnapshot.engineTimestamp && !mightMatchEngine(url, topUrl, engineHostIndex)) {
+        const dp = engineHostIndex.defaultPayload || {};
+        return {
+          css: cosmetic ? (dp.css || []) : [],
+          styles: cosmetic ? (dp.styles || []) : [],
+          procedural: cosmetic ? (dp.procedural || []) : [],
+          scriptlets: dp.scriptlets || [],
+          generic_scriptlets: dp.generic_scriptlets || [],
+          generichide: dp.generichide === true,
+          urlScoped: false,
+          scriptlets_host_wide: dp.scriptlets_host_wide !== false,
+          cosmeticFiltering: cosmetic,
+          engineTimestamp: engineHostIndex.engineTimestamp,
+          disabled: false,
+          paused: false
+        };
+      }
+    }
     if (!cached) {
-      if (tabId && !pendingConfigurationRequests.has(exact) && !consumeFrameNativeTurn(tabId)) {
+      if (tabId && !pendingConfigurationRequests.has(cacheKey(url, topUrl)) && !consumeFrameNativeTurn(tabId)) {
         throw new Error("Native frame request rate limited");
       }
       return requestConfigurationCoalesced(message, url, topUrl);
@@ -889,7 +1122,7 @@
     includeContent: true, maxInlineContentBytes: 512 * 1024
   });
   browser.windows?.onFocusChanged?.addListener(windowId => {
-    if (windowId !== browser.windows?.WINDOW_ID_NONE) void scheduleInstallRemoveParamDNRRules(false);
+    if (windowId !== browser.windows?.WINDOW_ID_NONE) schedulePeriodicStateCheck(2000);
   });
   const resolveFrameConfiguration = async (message, url, topUrl, authoritative = false, tabId = 0) => {
     try {
@@ -985,11 +1218,6 @@
     let binary = "";
     for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
     return btoa(binary);
-  };
-  const base64ToUint8Array = base64 => {
-    const binary = atob(base64), bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    return bytes;
   };
   const extractCharsetFromContentType = contentType => {
     const match = String(contentType || "").match(/charset\s*=\s*["']?([^;"'\s]+)/i);
@@ -1248,11 +1476,11 @@
   const scheduleDynamicScriptsRetry = () => {
     lastDynamicScriptsSync = Math.max(0, Date.now() - FEATURE_SYNC_REVALIDATE_INTERVAL_MS + DYNAMIC_SCRIPTS_RETRY_INTERVAL_MS);
   };
-  const backfillDynamicTabs = (needUS, needZapper, allZapperTabs, hostScopes) => {
+  const backfillDynamicTabs = (needUS, needZapper, allZapperTabs, hostScopes, matchAllUS = true) => {
     if (!(needUS || needZapper) || !browser.tabs?.query || !browser.scripting?.executeScript) return;
     browser.tabs.query({}).then(tabs => tabs.forEach(tab => {
       if (typeof tab.id !== "number" || !/^https?:/i.test(tab.url || "") || isCloudflareChallengeURL(tab.url)) return;
-      if (needUS) void injectUserScripts({ tabId: tab.id, allFrames: true });
+      if (needUS && (matchAllUS || mightMatchUserScripts(tab.url))) void injectUserScripts({ tabId: tab.id, allFrames: true });
       if (needZapper && (allZapperTabs || zapperHostMatchesUrl(tab.url, hostScopes))) void injectZapperContent({ tabId: tab.id, allFrames: true });
     }), () => {});
   };
@@ -1286,15 +1514,25 @@
       const data = preloaded ? await preloaded : null;
       if (epoch !== dynamicScriptsSyncEpoch) return;
       const preloadedResponse = data?.response;
+      const knownIndexVer = userScriptsHostIndex?.version;
+      const req = knownIndexVer ? { action: "getDynamicScriptsState", knownUserScriptsIndexVersion: knownIndexVer } : { action: "getDynamicScriptsState" };
       const response = typeof preloadedResponse?.userScriptsActive === "boolean" && typeof preloadedResponse?.zapperActive === "boolean"
         ? preloadedResponse
-        : await (force ? sendPriorityNativeMessage({ action: "getDynamicScriptsState" }) : readNativeRecently({ action: "getDynamicScriptsState" })).catch(() => null);
+        : await (force ? sendPriorityNativeMessage(req) : readNativeRecently(req)).catch(() => null);
       if (!response || typeof response.userScriptsActive !== "boolean" || typeof response.zapperActive !== "boolean") {
         scheduleDynamicScriptsRetry();
         return;
       }
       if (epoch !== dynamicScriptsSyncEpoch) return;
+      const prevUSActive = userScriptsActiveState;
+      const prevUSVersion = userScriptsHostIndex?.version ?? null;
+      if (response.userScriptsIndex) applyHostIndexes({ userScriptsIndex: response.userScriptsIndex });
       const userScriptsActive = response.userScriptsActive;
+      if (!userScriptsActive) {
+        void clearWarmUserscripts();
+        prefetchedUserScripts.clear();
+      }
+      const registerAllUrlsUS = userScriptsActive && (!userScriptsHostIndex || userScriptsHostIndex.allUrls === true);
       const redirectGuardExcludedHosts = normalizeScopeList(response.redirectGuardExcludedHosts);
       const redirectGuardMatches = response.redirectGuardOnlySelected === true
         ? zapperMatchesForHosts(normalizeScopeList(response.redirectGuardAllowedHosts))
@@ -1354,7 +1592,7 @@
           if (Object.hasOwn(stateUpdates, WARM_FILTER_STATE_CACHE_KEY)) lastPersistedWarmFilterStateKey = null;
         });
       }
-      const sigObj = matches => JSON.stringify({ userScriptsActive, redirectGuardActive, redirectGuardMatches, redirectGuardExcludeMatches, zapperActive, zapperMatches: matches });
+      const sigObj = matches => JSON.stringify({ userScriptsActive, userScriptsAllUrls: registerAllUrlsUS, redirectGuardActive, redirectGuardMatches, redirectGuardExcludeMatches, zapperActive, zapperMatches: matches });
       const initialSignature = sigObj(effectiveZapperMatches);
       if (!force && !reRegister && lastSyncedDynamicScriptsSignature === initialSignature) return;
       if (canRegisterNoAutoplay) {
@@ -1362,12 +1600,13 @@
         const installed = await browser.scripting.getRegisteredContentScripts({ ids }).catch(() => []);
         const byId = new Map((installed || []).filter(s => typeof s?.id === "string").map(s => [s.id, s]));
         const existingUS = byId.get(USERSCRIPTS_SCRIPT.id);
-        if ((reRegister && userScriptsActive) || !isRegisteredScriptCurrent(existingUS, userScriptsActive, USERSCRIPTS_SCRIPT)) {
+        if ((reRegister && registerAllUrlsUS) || !isRegisteredScriptCurrent(existingUS, registerAllUrlsUS, USERSCRIPTS_SCRIPT)) {
           await browser.scripting.unregisterContentScripts({ ids: [USERSCRIPTS_SCRIPT.id] }).catch(() => {});
-          if (userScriptsActive) {
+          if (registerAllUrlsUS) {
             await browser.scripting.registerContentScripts([USERSCRIPTS_SCRIPT]).catch(error => console.warn("[wBlock] Userscript content script registration failed:", error));
           }
         }
+        if (!registerAllUrlsUS && userScriptsActive) void warmUserscriptRegistry.hydrate();
         const existingRG = byId.get(REDIRECT_GUARD_SCRIPT_ID);
         const rgSpec = { id: REDIRECT_GUARD_SCRIPT_ID, js: ["redirect-guard.js"], matches: redirectGuardMatches, excludeMatches: redirectGuardExcludeMatches, allFrames: false, runAt: "document_start", world: "ISOLATED" };
         if ((reRegister && redirectGuardActive) || !isRegisteredScriptCurrent(existingRG, redirectGuardActive, rgSpec, true)) {
@@ -1397,14 +1636,15 @@
         if (epoch === dynamicScriptsSyncEpoch) lastSyncedDynamicScriptsSignature = sigObj(effectiveZapperMatches);
         const existingZapperMatches = Array.isArray(existingZapper?.matches) ? existingZapper.matches : [];
         const addedZapperMatches = zapperActive ? effectiveZapperMatches.filter(m => !existingZapperMatches.includes(m)) : [];
-        const needUSBackfill = userScriptsActive && (reRegister || !existingUS);
+        const usBecameActiveOrChanged = prevUSActive !== true || (userScriptsHostIndex && prevUSVersion !== userScriptsHostIndex.version);
+        const needUSBackfill = userScriptsActive && (reRegister || (registerAllUrlsUS ? !existingUS : usBecameActiveOrChanged));
         const needZapperBackfill = zapperActive && (reRegister || !existingZapper || addedZapperMatches.length > 0);
         if (needUSBackfill || needZapperBackfill) {
           const allZapperTabs = effectiveZapperMatches.includes("<all_urls>");
           const prevMatches = prevSignature ? (JSON.parse(prevSignature).zapperMatches || []) : [];
           const newlyAllZapper = allZapperTabs && !prevMatches.includes("<all_urls>");
           const backfillScopes = reRegister ? combinedHosts : combinedHosts.filter(h => addedZapperMatches.includes(zapperMatchPatternForHost(h)));
-          backfillDynamicTabs(needUSBackfill, needZapperBackfill, newlyAllZapper || (allZapperTabs && (reRegister || !existingZapper)), backfillScopes);
+          backfillDynamicTabs(needUSBackfill, needZapperBackfill, newlyAllZapper || (allZapperTabs && (reRegister || !existingZapper)), backfillScopes, registerAllUrlsUS);
         }
         return;
       }
@@ -1416,7 +1656,7 @@
       const needZapperBackfill = zapperActive && (force || (prev !== null && addedZapperMatches.length > 0));
       if (needUSBackfill || needZapperBackfill) {
         const scopes = force ? combinedHosts : combinedHosts.filter(h => addedZapperMatches.includes(zapperMatchPatternForHost(h)));
-        backfillDynamicTabs(needUSBackfill, needZapperBackfill, effectiveZapperMatches.includes("<all_urls>"), scopes);
+        backfillDynamicTabs(needUSBackfill, needZapperBackfill, effectiveZapperMatches.includes("<all_urls>"), scopes, registerAllUrlsUS);
       }
     }).catch(error => {
       scheduleDynamicScriptsRetry();
@@ -1619,6 +1859,7 @@
       const host = sender?.tab && sender.frameId === 0 ? frameHttpHost(sender) : "";
       if (!host) return { ok: false };
       const response = await sendPriorityNativeMessage({ action: "alwaysAllowRedirects", host });
+      forgetRecentNativeState();
       await syncDynamicContentScripts(true);
       return { ok: response?.ok === true };
     }
@@ -1649,8 +1890,10 @@
       dynamicMutationEpoch += 1;
       forgetRecentNativeState();
       engineTimestamp = 0;
+      engineHostIndex = userScriptsHostIndex = null;
+      prefetchedUserScripts.clear();
       pendingConfigurationRequests.clear();
-      await Promise.all([clearPersistedConfigCache(), clearDocumentStartSessionCache(), clearWarmScriptlets(), clearWarmProcedural()]);
+      await Promise.all([clearPersistedConfigCache(), clearDocumentStartSessionCache(), clearWarmScriptlets(), clearWarmProcedural(), clearWarmUserscripts()]);
       await syncDynamicContentScripts(true);
       await scheduleInstallRemoveParamDNRRules(true);
       await refreshActionStateForActiveTabs();
@@ -1821,17 +2064,29 @@
     }
     if (action === "getUserScripts") {
       const epoch = nativeStateEpoch;
+      const prefetchKey = `${sender.tab?.id ?? 0}:${sender.frameId ?? 0}`;
+      const prefetched = prefetchedUserScripts.get(prefetchKey);
+      if (prefetched) prefetchedUserScripts.delete(prefetchKey);
       const userScriptRequest = {
         action: "getUserScripts", url: message.url, isTopFrame: message.isTopFrame,
         includeContent: message.includeContent === true, maxInlineContentBytes: message.maxInlineContentBytes || 0
       };
       try {
-        const response = await readNativeRecently(userScriptRequest, sendUserScriptRequest, answer => Array.isArray(answer.userScripts) && answer.userScripts.length === 0);
+        const usePrefetch = prefetched && prefetched.url === message.url && prefetched.epoch === epoch && Date.now() - prefetched.at < CONFIG_REVALIDATE_INTERVAL_MS;
+        const response = await (usePrefetch
+          ? prefetched.promise
+          : readNativeRecently(userScriptRequest, sendUserScriptRequest, answer => Array.isArray(answer.userScripts) && answer.userScripts.length === 0));
         if (epoch === nativeStateEpoch && !response?.error && response?.emptySubframes === true) {
           readNativeRecently({ ...userScriptRequest, isTopFrame: false }, () => Promise.resolve({ userScripts: [] }));
         }
         const scripts = response?.userScripts || [];
-        return response?.error ? { userScripts: scripts, error: response.error } : { userScripts: scripts };
+        if (scripts.length > 0 && sender.tab?.incognito !== true && canRegisterNoAutoplay && userScriptsHostIndex && !userScriptsHostIndex.allUrls) {
+          warmUserscriptRegistry.sync(message.url, USERSCRIPTS_SCRIPT.js);
+        }
+        const reply = { userScripts: scripts };
+        if (response?.validated === true) reply.validated = true;
+        if (response?.error) reply.error = response.error;
+        return reply;
       } catch (error) {
         const errorMessage = errMsg(error);
         console.error(`[wBlock] Failed to get userscripts: ${errorMessage}`, error);
@@ -2025,7 +2280,8 @@
       const tabId = sender.tab?.id;
       if (!tabId || !Number.isSafeInteger(sender.frameId) || sender.frameId < 0
         || !Array.isArray(items) || isCloudflareChallengeURL(sender.url)) return { injected: false };
-      const state = await requestBlockingState(hostOf(sender.tab?.url || sender.url)).catch(() => null);
+      const siteHost = hostOf(sender.tab?.url || sender.url);
+      const state = snapshotBlockingStateForHost(siteHost) || await requestBlockingState(siteHost).catch(() => null);
       if (typeof state?.disabled !== "boolean" || typeof state.paused !== "boolean") {
         return isScriptlets ? { injected: false, failedScriptlets: items } : { injected: false };
       }
@@ -2035,7 +2291,7 @@
       if (!isScriptlets) {
         return { injected: await applyProcedural({ tabId, frameIds: [sender.frameId] }, items, httpOrigin(sender.url)) };
       }
-      const topUrl = sender.frameId === 0 ? undefined : sender.tab?.url;
+      const topUrl = effectiveCacheTopUrl(sender.frameId === 0 ? undefined : sender.tab?.url);
       const exact = cacheKey(sender.url, topUrl);
       const cachedConfig = cache.get(exact) || (hostKey(sender.url, topUrl) && cache.get(hostKey(sender.url, topUrl)));
       const failedScriptlets = await runScriptlets(
@@ -2081,9 +2337,12 @@
         if (userScriptsActiveState === null) await syncDynamicContentScripts(true).catch(() => {});
         const active = userScriptsActiveState === null ? lastPersistedUserScriptsActive === true : userScriptsActiveState === true;
         if (!active) return { ok: true, injected: false, active: false };
+        if (userScriptsHostIndex && !userScriptsHostIndex.allUrls && !mightMatchUserScripts(sender?.url)) {
+          return { ok: true, injected: false, active: false };
+        }
         if (browser.scripting?.executeScript) {
           const injected = await injectUserScripts({ tabId: targetTabId, frameIds: [targetFrameId] });
-          if (canRegisterNoAutoplay) void reRegisterUserscriptsScript();
+          if (canRegisterNoAutoplay && (!userScriptsHostIndex || userScriptsHostIndex.allUrls)) void reRegisterUserscriptsScript();
           return { ok: true, injected, active: true };
         }
       }
@@ -2110,6 +2369,25 @@
     }
     if (isCloudflareChallengeURL(url) || isCloudflareChallengeURL(topUrl)) {
       return { type: MessageType.InitContentScript, disabled: true, paused: false };
+    }
+    await configCacheHydration.catch(() => {});
+    const usMightMatch = mightMatchUserScripts(url);
+    if (!blankFrame && tabId && usMightMatch && userScriptsHostIndex && !userScriptsHostIndex.allUrls
+      && Number.isSafeInteger(sender.frameId) && sender.frameId >= 0 && /^https?:\/\//.test(sender.url || '')) {
+      const frameURL = frameURLWithoutRootDot(sender.url);
+      const usReq = { action: "getUserScripts", url: frameURL, isTopFrame: frameId === 0, includeContent: true, maxInlineContentBytes: 512 * 1024 };
+      const usPromise = readNativeRecently(usReq, sendUserScriptRequest, answer => Array.isArray(answer.userScripts) && answer.userScripts.length === 0)
+        .then(res => {
+          if (Array.isArray(res?.userScripts) && res.userScripts.length > 0 && !incognito && canRegisterNoAutoplay) {
+            warmUserscriptRegistry.sync(frameURL, USERSCRIPTS_SCRIPT.js);
+          }
+          return res;
+        });
+      usPromise.catch(() => {});
+      prefetchedUserScripts.set(`${tabId}:${frameId}`, { url: frameURL, epoch: nativeStateEpoch, promise: usPromise, at: Date.now() });
+      if (!warmUserscriptRegistry.has(frameURL) && browser.scripting?.executeScript) {
+        void injectUserScripts({ tabId, frameIds: [frameId] });
+      }
     }
     const resolved = await resolveFrameConfiguration(lookup, url, topUrl, false, tabId);
     if (resolved.error) {
@@ -2146,9 +2424,9 @@
       response.userScripts = [];
       response.zapper = { ok: true, rules: [], inheritedRules: [], disabled: false, paused: zapperPausedState };
     }
-    await configCacheHydration.catch(() => {});
     const effectiveUserScriptsActive = userScriptsActiveState === null ? lastPersistedUserScriptsActive : userScriptsActiveState;
     if (isCloudflareChallengeURL(url)) response.userScriptsActive = false;
+    else if (userScriptsHostIndex) response.userScriptsActive = usMightMatch;
     else if (typeof effectiveUserScriptsActive === "boolean") response.userScriptsActive = effectiveUserScriptsActive;
     return response;
   };
@@ -2257,6 +2535,8 @@
   };
   const getBlockingStateForAction = async (host, tabUrl) => {
     const normalizedHost = normalizeSiteDisabledHost(host);
+    const snapState = snapshotBlockingStateForHost(normalizedHost);
+    if (snapState) return { paused: snapState.paused, disabled: !snapState.paused && Boolean(normalizedHost && snapState.disabled) };
     if (normalizedHost) {
       const recent = recentHostBlockingState.get(normalizedHost);
       if (recent && Date.now() - recent.at < CONFIG_REVALIDATE_INTERVAL_MS) {
@@ -2357,10 +2637,15 @@
   const MAINTENANCE_PING_INTERVAL_MS = 15 * 60 * 1000;
   const createMaintenancePing = (action, label, onSuccess) => {
     let lastPingAt = 0, inFlight = null;
-    return () => {
+    return async () => {
+      await configCacheHydration.catch(() => {});
+      const persisted = persistedPingTimes[action];
+      if (lastPingAt === 0 && Number.isFinite(persisted) && persisted > 0) lastPingAt = persisted;
       const now = Date.now();
       if (inFlight || (now >= lastPingAt && now - lastPingAt < MAINTENANCE_PING_INTERVAL_MS)) return inFlight || Promise.resolve();
       lastPingAt = now;
+      persistedPingTimes[action] = now;
+      browser.storage?.local?.set?.({ [MAINTENANCE_PING_STORAGE_KEY]: { ...persistedPingTimes } })?.catch?.(() => {});
       inFlight = sendMaintenanceNativeMessage({ action })
         .then(response => { if (onSuccess) onSuccess(response); })
         .catch(error => console.warn(`[wBlock] ${label} failed:`, error))
@@ -2469,7 +2754,7 @@
         if (/^https?:\/\//i.test(changeInfo.url)) {
           void maybeRedirectSearchTab(tabId, changeInfo.url);
           realPageNativeRequestStarted = true;
-          void scheduleInstallRemoveParamDNRRules(false);
+          schedulePeriodicStateCheck();
           if (!isCloudflareChallengeURL(changeInfo.url) && changeInfo.url.length <= CACHE_KEY_MAX_LENGTH && consumeFrameNativeTurn(tabId, { background: true })) {
             void getConfiguration(frameLookupMessage({ url: changeInfo.url, frameId: 0 }, false), changeInfo.url, undefined).catch(() => {});
           }
@@ -2483,6 +2768,7 @@
         actionUiStateByTab.delete(tab.id);
         contentScriptSeenByTab.delete(tab.id);
         clearTabZapperSheets(tab.id);
+        clearTabUserScriptPrefetches(tab.id);
       }
       if (changeInfo?.status && changeInfo.status !== "complete" && !changeInfo.url) return;
       syncActionStateForTab(tab);
@@ -2514,6 +2800,7 @@
         store.delete(tabId);
       }
       clearTabZapperSheets(tabId);
+      clearTabUserScriptPrefetches(tabId);
       closeTabGMResponseStreams(tabId);
     });
   }
@@ -3012,12 +3299,14 @@
     clearDocumentStartSessionCache();
     gpcSyncEpoch += 1; dnrVerifyEpoch += 1; dynamicScriptsSyncEpoch += 1; dynamicMutationEpoch += 1;
     lastSyncedGPCEnabled = noAutoplayLoaded = lastSyncedDynamicScriptsSignature = zapperAllUrlsFallbackKey = verifiedDNRInstall = null;
-    lastPersistedZapperHasRules = lastPersistedWarmFilterStateKey = null;
-    lastGPCSync = lastNoAutoplaySync = lastDynamicScriptsSync = lastUserscriptReRegisterAt = 0;
+    lastPersistedZapperHasRules = lastPersistedWarmFilterStateKey = lastKnownStateDigest = null;
+    lastGPCSync = lastNoAutoplaySync = lastDynamicScriptsSync = lastUserscriptReRegisterAt = lastPeriodicStateSync = 0;
     sawPausedBlocking = false;
     pendingZapperHosts.clear();
+    prefetchedUserScripts.clear();
     warmScriptletRegistry.reset();
     warmProceduralRegistry.reset();
+    warmUserscriptRegistry.reset();
     scheduleInstallRemoveParamDNRRules(true, { reconcile: true });
     syncNoAutoplayScripts(true);
     syncGlobalPrivacyControl();
@@ -3066,9 +3355,10 @@
     try { await requestConfigurationCoalesced({}, NATIVE_WARMUP_URL, undefined); }
     catch (error) { console.warn("[wBlock] Native host warm-up failed:", error); }
   };
-  const syncExtensionStartupState = () => {
+  const syncExtensionStartupState = ({ isPeriodic = false } = {}) => {
     const includeBlockedCount = canDisplayActionCount && Number(browser.declarativeNetRequest?.MAX_NUMBER_OF_DYNAMIC_AND_SESSION_RULES) > 0;
     const startupFetch = (async () => {
+      await configCacheHydration.catch(() => {});
       const storage = browser.storage?.local?.get
         ? await browser.storage.local.get([
           REMOVE_PARAM_DNR_STORAGE_KEY, SEARCH_REDIRECTS_STORAGE_KEY, ZAPPER_HAS_RULES_CACHE_KEY,
@@ -3083,33 +3373,76 @@
       const knownRPVersion = str(storedDNRState?.version);
       const knownDSVersion = str(storedDNRState?.disabledVersion);
       const knownBCVersion = includeBlockedCount ? str(storedDNRState?.countVersion) : null;
+      const knownEngineTs = engineHostIndex?.engineTimestamp || 0;
+      const knownUSVersion = userScriptsHostIndex?.version || null;
       const raw = await sendPriorityNativeMessage({
         action: "getExtensionStartupState", includeBlockedCount,
         removeParamLimit: REMOVE_PARAM_DNR_CHUNK_SIZE, disabledSitesLimit: REMOVE_PARAM_DNR_CHUNK_SIZE, blockedCountLimit: BLOCKED_COUNT_DNR_CHUNK_SIZE,
-        ...(knownRPVersion ? { knownRemoveParamVersion: knownRPVersion } : {}),
-        ...(knownDSVersion ? { knownDisabledSitesVersion: knownDSVersion } : {}),
-        ...(knownBCVersion ? { knownBlockedCountVersion: knownBCVersion } : {})
+        ...(knownRPVersion !== null ? { knownRemoveParamVersion: knownRPVersion } : {}),
+        ...(knownDSVersion !== null ? { knownDisabledSitesVersion: knownDSVersion } : {}),
+        ...(knownBCVersion !== null ? { knownBlockedCountVersion: knownBCVersion } : {}),
+        ...(knownEngineTs > 0 ? { knownEngineTimestamp: knownEngineTs } : {}),
+        ...(knownUSVersion ? { knownUserScriptsIndexVersion: knownUSVersion } : {}),
+        ...(isPeriodic && lastKnownStateDigest && verifiedDNRInstall ? { knownStateDigest: lastKnownStateDigest } : {})
       }).catch(() => null);
+      if (raw?.ok === true && raw.unchanged === true) {
+        supportsCombinedStartupState = true;
+        if (typeof raw.stateDigest === "string") lastKnownStateDigest = raw.stateDigest;
+        if (blockingSnapshot) blockingSnapshotAt = Date.now();
+        lastDynamicScriptsSync = lastNoAutoplaySync = lastGPCSync = lastRemoveParamDNRCheck = lastPeriodicStateSync = Date.now();
+        return { storage, storedDNRState, unchanged: true, response: null };
+      }
       const valid = raw?.ok === true && [raw.dynamicScripts, raw.noAutoplay, raw.globalPrivacyControl, raw.removeParamDNR].every(v => v && typeof v === "object");
-      if (valid && Array.isArray(raw.searchRedirects)) updateSearchRedirects(raw.searchRedirects);
-      return { storage, storedDNRState, response: valid ? raw : null };
+      if (valid) {
+        supportsCombinedStartupState = true;
+        lastKnownStateDigest = typeof raw.stateDigest === "string" ? raw.stateDigest : null;
+        lastPeriodicStateSync = Date.now();
+        applyBlockingSnapshot(raw.blockingSnapshot);
+        applyHostIndexes({ engineIndex: raw.engineHostIndex, userScriptsIndex: raw.dynamicScripts?.userScriptsIndex });
+        if (Array.isArray(raw.searchRedirects)) updateSearchRedirects(raw.searchRedirects);
+      } else if (!isPeriodic) {
+        supportsCombinedStartupState = false;
+      }
+      return { storage, storedDNRState, unchanged: false, response: valid ? raw : null };
     })();
-    scheduleInstallRemoveParamDNRRules(true, {
-      preloaded: startupFetch.then(({ storedDNRState, response }) => ({
-        storedState: storedDNRState,
-        rpResponse: response ? response.removeParamDNR : null,
-        dsResponse: response ? (response.disabledSitesDNR ?? null) : undefined,
-        bcResponse: response && includeBlockedCount ? response.blockedCountDNR : null
-      }))
+    const runSyncers = startupFetch.then(({ storage, storedDNRState, unchanged, response }) => {
+      if (unchanged) return;
+      if (isPeriodic && response && verifiedDNRInstall) lastRemoveParamDNRCheck = Date.now();
+      scheduleInstallRemoveParamDNRRules(!isPeriodic, {
+        preloaded: Promise.resolve({
+          storedState: storedDNRState,
+          rpResponse: response ? response.removeParamDNR : null,
+          dsResponse: response ? (response.disabledSitesDNR ?? null) : undefined,
+          bcResponse: response && includeBlockedCount ? response.blockedCountDNR : null
+        })
+      });
+      syncNoAutoplayScripts(false, Promise.resolve({ storage, response: response ? response.noAutoplay : null }));
+      syncGlobalPrivacyControl(Promise.resolve(response ? response.globalPrivacyControl : null));
+      syncDynamicContentScripts(false, Promise.resolve({
+        storedZapperHasRules: typeof storage?.[ZAPPER_HAS_RULES_CACHE_KEY] === "boolean" ? storage[ZAPPER_HAS_RULES_CACHE_KEY] : undefined,
+        storedUserScriptsActive: typeof storage?.[USERSCRIPTS_ACTIVE_CACHE_KEY] === "boolean" ? storage[USERSCRIPTS_ACTIVE_CACHE_KEY] : undefined,
+        storedWarmFilterStateKey: typeof storage?.[WARM_FILTER_STATE_CACHE_KEY] === "string" ? storage[WARM_FILTER_STATE_CACHE_KEY] : undefined,
+        response: response ? response.dynamicScripts : null
+      }));
+    }).finally(() => {
+      if (startupStateInFlight === runSyncers) startupStateInFlight = null;
     });
-    syncNoAutoplayScripts(false, startupFetch.then(({ storage, response }) => ({ storage, response: response ? response.noAutoplay : null })));
-    syncGlobalPrivacyControl(startupFetch.then(({ response }) => (response ? response.globalPrivacyControl : null)));
-    syncDynamicContentScripts(false, startupFetch.then(({ storage, response }) => ({
-      storedZapperHasRules: typeof storage?.[ZAPPER_HAS_RULES_CACHE_KEY] === "boolean" ? storage[ZAPPER_HAS_RULES_CACHE_KEY] : undefined,
-      storedUserScriptsActive: typeof storage?.[USERSCRIPTS_ACTIVE_CACHE_KEY] === "boolean" ? storage[USERSCRIPTS_ACTIVE_CACHE_KEY] : undefined,
-      storedWarmFilterStateKey: typeof storage?.[WARM_FILTER_STATE_CACHE_KEY] === "string" ? storage[WARM_FILTER_STATE_CACHE_KEY] : undefined,
-      response: response ? response.dynamicScripts : null
-    })));
+    startupStateInFlight = runSyncers;
+    return runSyncers;
+  };
+  const schedulePeriodicStateCheck = (minInterval = FEATURE_SYNC_REVALIDATE_INTERVAL_MS) => {
+    if (supportsCombinedStartupState === true) {
+      if (startupStateInFlight || Date.now() - lastPeriodicStateSync < minInterval) return;
+      lastPeriodicStateSync = Date.now();
+      void syncExtensionStartupState({ isPeriodic: true });
+      return;
+    }
+    if (supportsCombinedStartupState === false) {
+      scheduleInstallRemoveParamDNRRules(false);
+      syncNoAutoplayScripts();
+      syncGlobalPrivacyControl();
+      syncDynamicContentScripts();
+    }
   };
   configCacheHydration.then(warmUpNativeHost);
   refreshActionStateForActiveTabs();
@@ -3119,10 +3452,7 @@
       realPageNativeRequestStarted = true;
       if (sender?.frameId === 0 && typeof sender.tab?.id === "number" && sender.url) void maybeRedirectSearchTab(sender.tab.id, sender.url);
     }
-    scheduleInstallRemoveParamDNRRules(false);
-    syncNoAutoplayScripts();
-    syncGlobalPrivacyControl();
-    syncDynamicContentScripts();
+    schedulePeriodicStateCheck();
     if (!canRegisterNoAutoplay && request?.type === MessageType.InitContentScript
       && typeof sender?.tab?.id === "number" && Number.isSafeInteger(sender.frameId) && !isCloudflareChallengeURL(sender.url)) {
       const target = { tabId: sender.tab.id, frameIds: [sender.frameId] };

@@ -135,6 +135,59 @@ pub struct PagePayload {
     pub popup_blocked: Option<bool>,
 }
 
+/// Compact host-presence index exported to the extension so frames with no
+/// matching runtime rules skip native XPCs completely.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostIndex {
+    pub bits: String,
+    pub k: u8,
+    pub has_entity: bool,
+    pub has_labels: bool,
+    pub ancestors: Vec<String>,
+    pub ancestor_has_entity: bool,
+    pub ancestor_all: bool,
+    pub regexes: Vec<String>,
+    pub url_needles: Vec<String>,
+    pub all_urls: bool,
+    pub default_payload: PagePayload,
+}
+
+const BLOOM_K: u8 = 7;
+
+// Bloom contract shared by runtime.rs, WebExtensionRequestHandler.swift, and background.js (FNV-1a double-hash, k=7).
+fn encode_bloom<'a>(keys: impl IntoIterator<Item = &'a str>, count: usize) -> Vec<u8> {
+    if count == 0 { return Vec::new(); }
+    let byte_len = (count * 12).div_ceil(8).clamp(64, 1 << 20);
+    let bit_count = byte_len * 8;
+    let mut buf = vec![0u8; byte_len];
+    for key in keys {
+        let (mut h1, mut h2) = (2166136261u32, 33554467u32);
+        for &b in key.as_bytes() {
+            h1 = (h1 ^ u32::from(b)).wrapping_mul(16777619);
+            h2 = (h2 ^ u32::from(b)).wrapping_mul(2246822519);
+        }
+        h2 |= 1;
+        for i in 0..u32::from(BLOOM_K) {
+            let bit = (h1.wrapping_add(i.wrapping_mul(h2)) as usize) % bit_count;
+            buf[bit >> 3] |= 1 << (bit & 7);
+        }
+    }
+    buf
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        out.extend([T[(n >> 18) as usize & 63] as char, T[(n >> 12) as usize & 63] as char,
+            if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' },
+            if c.len() > 2 { T[n as usize & 63] as char } else { '=' }]);
+    }
+    out
+}
+
 /// Scriptlet calls and the rules that select them, read in place. Loading an
 /// engine copies these tables and decodes the generic rules' scopes once.
 struct Scriptlets {
@@ -1125,6 +1178,105 @@ impl Engine {
         (scope, url_scoped, document_by_url)
     }
 
+    fn build_payload(&self, calls: Vec<(Vec<&str>, bool)>, generichide: bool, elemhide: bool, url_scoped: bool, scriptlets_host_wide: bool) -> PagePayload {
+        let (mut hide, mut styles, mut procedural, mut scriptlets, mut generic_scriptlets) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (call, generic) in calls {
+            let list = match call[0] {
+                "wbe:hide" => &mut hide,
+                "wbe:css" => &mut styles,
+                "wbe:procedural" => &mut procedural,
+                _ => {
+                    if generic { generic_scriptlets.push(scriptlets.len()); }
+                    scriptlets.push(call.into_iter().map(str::to_owned).collect());
+                    continue;
+                }
+            };
+            if !elemhide { list.push(call[1].to_owned()); }
+        }
+        hide.sort_unstable();
+        PagePayload { hide, styles, procedural, scriptlets, generic_scriptlets, generichide, url_scoped, scriptlets_host_wide, popup_blocked: None }
+    }
+
+    /// Payload for a host with no matching host/entity/ancestor/regex/URL rules.
+    pub fn default_payload(&self) -> PagePayload {
+        let mut scope = ExceptionScope::empty();
+        for (id, _) in self.pages.rules.pairs("") {
+            let mut call = self.pages.reader(id);
+            let (Some(7), Some(_), Some(bits), Some(_), Some(_), Some(pattern), Some(to), Some(_)) =
+                (call.varint(), call.bytes(), call.str(), call.bytes(), call.bytes(), call.str(), call.str(), call.str()) else { continue };
+            if pattern == ".*" && to.is_empty() { scope |= ExceptionScope::from_bits_truncate(bits.parse().unwrap_or(0)); }
+        }
+        let (specific_off, generic_off, document) = (scope.contains(ExceptionScope::SHIDE), scope.contains(ExceptionScope::GHIDE), scope.contains(ExceptionScope::DOC));
+        let elemhide = scope.intersects(ExceptionScope::DOC | ExceptionScope::EHIDE);
+        let calls = if document { Vec::new() } else { self.scriptlets.lookup("", &mut vec![String::new()], None, !specific_off, !generic_off) };
+        self.build_payload(calls, elemhide || generic_off, elemhide, false, true)
+    }
+
+    /// Builds a compact host-presence index covering every host, entity, label,
+    /// ancestor (`>>`), domain regex, and URL-scoped generic page exception.
+    pub fn host_index(&self) -> HostIndex {
+        let default_payload = self.default_payload();
+        let has_default_hides = !default_payload.hide.is_empty();
+        let has_default_cosmetics = has_default_hides || !default_payload.styles.is_empty() || !default_payload.procedural.is_empty();
+        let has_any_generic = has_default_cosmetics || !default_payload.scriptlets.is_empty() || !self.scriptlets.rules.pairs("").is_empty();
+
+        let mut hosts = HashSet::new();
+        let mut ancestors = std::collections::BTreeSet::new();
+        let mut regexes: std::collections::BTreeSet<String> = self.scriptlets.patterns.iter().cloned().collect();
+        let mut url_needles = std::collections::BTreeSet::new();
+        let (mut has_entity, mut has_labels, mut ancestor_has_entity, mut ancestor_all, mut all_urls) = (false, false, false, false, false);
+
+        let mut add_key = |raw: &str| {
+            if raw.is_empty() { return; }
+            if let Some(anc) = raw.strip_suffix(">>") {
+                if anc.starts_with('/') && anc.ends_with('/') { ancestor_all = true; }
+                else { ancestor_has_entity |= anc.ends_with(".*"); ancestors.insert(anc.to_owned()); }
+            } else if !(raw.starts_with('/') && raw.ends_with('/')) {
+                has_entity |= raw.ends_with(".*");
+                has_labels |= raw.starts_with('|');
+                hosts.insert(raw.to_owned());
+            }
+        };
+        let tables: &[&Table] = if has_any_generic {
+            &[&self.scriptlets.rules, &self.scriptlets.exceptions, &self.pages.rules]
+        } else {
+            &[&self.scriptlets.rules]
+        };
+        for &table in tables {
+            for i in 0..table.len() { if let Ok(k) = std::str::from_utf8(table.key_value(i).0) { add_key(k); } }
+        }
+        for (_, excl_id) in self.scriptlets.rules.pairs("") {
+            if excl_id != 0 { for e in self.scriptlets.exclusion(excl_id) { add_key(e); } }
+        }
+        if has_any_generic {
+            regexes.extend(self.pages.patterns.iter().cloned());
+            for (id, excl_id) in self.pages.rules.pairs("") {
+                if excl_id != 0 { for e in self.pages.exclusion(excl_id) { add_key(e); } }
+                let mut call = self.pages.reader(id);
+                let (Some(7), Some(_), Some(bits), Some(_), Some(needle), Some(pattern), Some(to), Some(not_to)) =
+                    (call.varint(), call.bytes(), call.str(), call.bytes(), call.str(), call.str(), call.str(), call.str()) else { continue };
+                for k in not_to.split('\n').filter(|s| !s.is_empty()) { add_key(k); }
+                let scope = ExceptionScope::from_bits_truncate(bits.parse().unwrap_or(0));
+                let affects_default = scope.contains(ExceptionScope::DOC)
+                    || (scope.contains(ExceptionScope::EHIDE) && has_default_cosmetics)
+                    || (scope.contains(ExceptionScope::GHIDE) && has_default_hides);
+                if affects_default && pattern != ".*" {
+                    if !to.is_empty() { for k in to.split('\n') { add_key(k); } }
+                    else if !needle.is_empty() { url_needles.insert(needle.to_lowercase()); }
+                    else { all_urls = true; }
+                }
+            }
+        }
+
+        let bits = encode_base64(&encode_bloom(hosts.iter().map(String::as_str), hosts.len()));
+        HostIndex {
+            bits, k: BLOOM_K, has_entity, has_labels,
+            ancestors: ancestors.into_iter().collect(), ancestor_has_entity, ancestor_all,
+            regexes: regexes.into_iter().collect(), url_needles: url_needles.into_iter().collect(),
+            all_urls, default_payload,
+        }
+    }
+
     /// Normal page URLs return cosmetics and scriptlets. Internal
     /// `wbe-popup-https://opener/path#https://target/` URIs ask the same engine
     /// for a popup verdict while retaining the opener host for native site state.
@@ -1159,24 +1311,7 @@ impl Engine {
             let top = top_url.map(|t| host_of(t).to_ascii_lowercase());
             self.scriptlets.lookup(&host, &mut keys, top.as_deref(), !specific_off, !generic_off)
         };
-        let (mut hide, mut styles, mut procedural, mut scriptlets, mut generic_scriptlets) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for (call, generic) in calls {
-            let list = match call[0] {
-                "wbe:hide" => &mut hide,
-                "wbe:css" => &mut styles,
-                "wbe:procedural" => &mut procedural,
-                _ => {
-                    if generic {
-                        generic_scriptlets.push(scriptlets.len());
-                    }
-                    scriptlets.push(call.into_iter().map(str::to_owned).collect());
-                    continue;
-                }
-            };
-            if !elemhide { list.push(call[1].to_owned()); }
-        }
-        hide.sort_unstable();
-        PagePayload { hide, styles, procedural, scriptlets, generic_scriptlets, generichide: elemhide || generic_off, url_scoped, scriptlets_host_wide: !document_by_url, popup_blocked: None }
+        self.build_payload(calls, elemhide || generic_off, elemhide, url_scoped, !document_by_url)
     }
     fn blocks_popup(&self, host: &str, keys: &mut Vec<String>, target: &str, genericblock: bool) -> bool {
         // As uBO, data: and blob: targets are tested too; about:blank is where
@@ -2266,6 +2401,48 @@ example.com##.spaced:style(margin: 0 ! important; padding: 0 !important)
         let example = eng.lookup("https://example.com/");
         assert_eq!(example.scriptlets, vec![call(&["set-constant", "g", "1"]), call(&["set-constant", "g2", "1"]), call(&["set-constant", "s", "2"])]);
         assert_eq!(example.generic_scriptlets, vec![1]);
+    }
+
+    #[test]
+    fn bloom_and_host_index_cover_all_runtime_match_paths() {
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(
+            encode_base64(&encode_bloom(["example.com", "google.*"], 2)),
+            "AABAAAAAAAIAAAAQAAAAAAgAAAQAAAAAAAAAAQAAAAgAAAAAQAAAIAAAEAAAAIAAAAAABAAAAAAAAAAAAQCAAA=="
+        );
+        let keys = ["site.example", "skip.example", "entity.*", "exempt.example", "|labelonly"];
+        let bytes = encode_bloom(keys, keys.len());
+        let bit_count = bytes.len() * 8;
+        let bloom_has = |key: &str| {
+            let (mut h1, mut h2) = (2166136261u32, 33554467u32);
+            for &b in key.as_bytes() {
+                h1 = (h1 ^ u32::from(b)).wrapping_mul(16777619);
+                h2 = (h2 ^ u32::from(b)).wrapping_mul(2246822519);
+            }
+            h2 |= 1;
+            (0..u32::from(BLOOM_K)).all(|i| {
+                let bit = (h1.wrapping_add(i.wrapping_mul(h2)) as usize) % bit_count;
+                (bytes[bit >> 3] & (1 << (bit & 7))) != 0
+            })
+        };
+        for k in keys { assert!(bloom_has(k), "missing {k}"); }
+        assert!(!bloom_has("clean.example"));
+
+        let engine = roundtrip(
+            "##+js(set, gen, 1)\n~skip.example##+js(set, cond, 1)\nsite.example##.ad\n\
+             entity.*##+js(set, ent, 1)\nanc.example>>##+js(set, a, 1)\n/^rx[0-9]+\\.example$/##+js(set, r, 1)\n\
+             @@||exempt.example^$document\n@@||labelonly.*^$document\n@@/UrlHit/$document\n",
+        );
+        let idx = engine.host_index();
+        assert!(idx.has_entity && idx.has_labels && !idx.ancestor_all && !idx.all_urls);
+        assert_eq!(idx.ancestors, vec!["anc.example"]);
+        assert_eq!(idx.regexes, vec![r"^rx[0-9]+\.example$"]);
+        assert_eq!(idx.url_needles, vec!["urlhit"]);
+        assert_eq!(idx.default_payload.scriptlets, vec![call(&["set-constant", "gen", "1"]), call(&["set-constant", "cond", "1"])]);
+        assert!(!idx.default_payload.url_scoped && idx.default_payload.scriptlets_host_wide);
+        let clean = engine.lookup("https://clean.example/");
+        assert_eq!((&clean.scriptlets, &clean.hide), (&idx.default_payload.scriptlets, &idx.default_payload.hide));
+        assert!(!idx.bits.is_empty());
     }
 
 }
