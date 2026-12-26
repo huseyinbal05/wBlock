@@ -201,14 +201,12 @@ struct ContentBlockerPipelineTests {
             try writeFilter(priv, "||priv.example^\n@@||priv.example^\n", in: container)
             try writeFilter(aff, "!#safari_cb_affinity(security)\n||sec0.example^\n@@||sec-ok.example^\n!#safari_cb_affinity\n", in: container)
 
-            func compileAll(_ selection: [FilterList]) throws -> [ContentBlockerService.ContentBlockerTargetOutcome] {
+            func recompiled(_ selection: [FilterList]) throws -> Int {
                 let ordered = ContentBlockerMappingService.orderedForCompilation(selection)
                 let mapping = ContentBlockerMappingService.distribute(selectedFilters: selection, across: targets)
-                return try CompilationScope.$current.withValue(CompilationScope()) {
-                    try targets.map { try compileTarget(mapping[$0] ?? [], ordered: ordered, target: $0, all: targets, group: group, container: container) }
-                }
+                return try targets.filter { try !compileTarget(mapping[$0] ?? [], ordered: ordered, target: $0, all: targets, group: group, container: container).reusedCachedBase }.count
             }
-            _ = try compileAll([ads, priv, aff])
+            _ = try recompiled([ads, priv, aff])
 
             aff.lastUpdated = Date(timeIntervalSince1970: 9_000)
             try writeFilter(aff, "!#safari_cb_affinity(security)\n||sec1.example^\n||sec0.example^\n@@||sec-ok.example^\n!#safari_cb_affinity\n", in: container, bumpMtime: true)
@@ -217,7 +215,7 @@ struct ContentBlockerPipelineTests {
                 extraRulesText: { _ in nil }, groupIdentifier: group, containerURL: container
             )
             check(scan.fitsLimits && scan.dirtyIndices.count == 1, "1-list affinity update should dirty 1 blocker, got \(scan.dirtyIndices)")
-            checkEqual(try compileAll([ads, priv, aff]).filter { !$0.reusedCachedBase }.count, 1, "only 1 blocker recompiles on 1-list update")
+            checkEqual(try recompiled([ads, priv, aff]), 1, "only 1 blocker recompiles on 1-list update")
         }
     }
 

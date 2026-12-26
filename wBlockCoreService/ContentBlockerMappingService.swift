@@ -34,22 +34,16 @@ public enum ContentBlockerMappingService {
         }
     }
 
-    private static func deduplicated(_ selectedFilters: [FilterList]) -> [FilterList] {
-        Array(Dictionary(selectedFilters.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer }).values)
-    }
-
     /// Stable compile order by list ID so routine list updates do not shift
     /// list indices or `#681` duplicate ownership across unrelated blockers.
     public static func orderedForCompilation(_ selectedFilters: [FilterList]) -> [FilterList] {
-        deduplicated(selectedFilters).sorted { $0.id.uuidString < $1.id.uuidString }
+        let latestByID = Dictionary(selectedFilters.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
+        return ContentBlockerIncrementalCache.canonicalFilterOrder(Array(latestByID.values))
     }
 
     public static func orderedForDistribution(_ selectedFilters: [FilterList]) -> [FilterList] {
-        deduplicated(selectedFilters).sorted { lhs, rhs in
-            let lhsCount = lhs.sourceRuleCount ?? 0
-            let rhsCount = rhs.sourceRuleCount ?? 0
-            if lhsCount != rhsCount { return lhsCount > rhsCount }
-            return lhs.id.uuidString < rhs.id.uuidString
+        orderedForCompilation(selectedFilters).sorted {
+            ($1.sourceRuleCount ?? 0, $0.id.uuidString) < ($0.sourceRuleCount ?? 0, $1.id.uuidString)
         }
     }
 

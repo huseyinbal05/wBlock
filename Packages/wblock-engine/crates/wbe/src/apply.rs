@@ -178,8 +178,6 @@ pub struct TargetOutput {
 struct Parsed {
     /// Byte offset of the line in the list's text.
     offset: usize,
-    /// 1-based line number, the rule's `source.line`.
-    line: u32,
     identity: u64,
     /// Exceptions and `$badfilter` stay in every shard and drive #681.
     shared: bool,
@@ -875,12 +873,8 @@ impl Plan {
         // blocks alone leave too little room, so fewer blockers would not fit.
         let fewest = (base[target].ratio(&limits) / 0.85).ceil() as usize;
         let blockers = self.targets.len();
-        let mut others: Vec<usize> = (0..blockers)
-            .filter(|&t| t != target && Some(t) != cosmetic_target)
-            .collect();
-        if let Some(ct) = cosmetic_target {
-            others.push(ct);
-        }
+        let mut others: Vec<usize> = (0..blockers).filter(|&t| t != target).collect();
+        others.sort_by_key(|&t| Some(t) == cosmetic_target);
         for k in fewest.max(2)..=blockers {
             // The wide blocker, then cosmetic-free slots, with cosmetic_target last.
             let mut slots = vec![target];
@@ -979,11 +973,7 @@ impl Plan {
     /// `parse` did.
     fn rule(&self, list: usize, p: &Parsed) -> Rule {
         let spec = &self.lists[list];
-        let source = SourceRef {
-            list: list as u32,
-            line: p.line,
-        };
-        let mut rule = parse_one(self.line(list, p), source, spec.trusted, &mut Stats::default())
+        let mut rule = parse_one(self.line(list, p), SourceRef::default(), spec.trusted, &mut Stats::default())
             .expect("indexed record parses back");
         // The user's own exception for a host lifts the page block too. Another
         // list's would only lift the page's hides.
@@ -1099,12 +1089,8 @@ impl Plan {
         }
         // The fewest blockers the rest fits, preferring cosmetic-free slots so
         // `cosmetic_target` stays cosmetic-only unless all other slots fill up.
-        let mut others: Vec<usize> = (0..self.targets.len())
-            .filter(|&t| t != target && Some(t) != cosmetic_target)
-            .collect();
-        if let Some(ct) = cosmetic_target {
-            others.push(ct);
-        }
+        let mut others: Vec<usize> = (0..self.targets.len()).filter(|&t| t != target).collect();
+        others.sort_by_key(|&t| Some(t) == cosmetic_target);
         let (taken_load, kept_load, rest_load) = if self.limits.bytes == 0 {
             (taken.rules, kept.rules, rest.rules)
         } else {
@@ -1325,11 +1311,10 @@ impl Plan {
     }
 
     /// One blocker's output, with its admitted counts.
-    /// Changes whenever `compile_target(target, extras)` could: its own lists'
-    /// text, scope and shards, the #681 rules other blockers own, the #836
-    /// exceptions copied in, and the shared options. A list feeding only other
-    /// blockers changes it only through those copies, so callers can reuse a
-    /// blocker's last output when it is unchanged.
+    /// Changes whenever the rules `compile_target(target, extras)` writes could:
+    /// the lines it keeps with their lists' scope and trust, the #836 exceptions
+    /// copied in, its extras, and the shared options. Comments and rules other
+    /// blockers keep leave it alone. Only `Stats` can lag, which counts whole lists.
     pub fn fingerprint(&self, target: usize, extras: &[Extra]) -> u64 {
         self.fingerprinted(target, extras).0
     }
@@ -1661,52 +1646,18 @@ impl Plan {
         let candidates = parallel_indices(units.len(), |u| {
             let Unit { list, chunk, range } = &units[u];
             let (list, chunk) = (*list, *chunk);
-            let mut found: Vec<(u64, Rule)> = Vec::new();
-            for p in self.parsed[list].chunks[chunk][range.clone()]
-                .iter()
-                .filter(|p| {
-                    p.shared
-                        && (needs_cosmetic_exceptions || !p.cosmetic)
-                        && !self.holds(target, list, p)
-                })
-            {
-                let mut scoped_rules = Vec::new();
-                scoped(self.rule(list, p), &self.lists[list].scope, &mut scoped_rules);
-                for rule in scoped_rules {
-                    match &rule {
-                        Rule::Cosmetic(r) if r.exception && needs_cosmetic_exceptions => {
-                            found.push((identity(&r.raw), rule))
-                        }
-                        Rule::Network(r) if r.exception || r.badfilter => {
-                            found.push((identity(&r.raw), rule))
-                        }
-                        _ => {}
-                    }
+            let mut found = Vec::new();
+            for p in &self.parsed[list].chunks[chunk][range.clone()] {
+                let copied = p.shared && (p.network || p.cosmetic && needs_cosmetic_exceptions);
+                if copied && !self.holds(target, list, p) {
+                    scoped(self.rule(list, p), &self.lists[list].scope, &mut found);
                 }
             }
             found
         });
         let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for (id, mut rule) in candidates.into_iter().flatten() {
-            if !seen.insert(id) {
-                continue;
-            }
-            match &mut rule {
-                Rule::Network(r) => r.source = SourceRef::default(),
-                Rule::Cosmetic(r) => r.source = SourceRef::default(),
-                Rule::Scriptlet(r) => r.source = SourceRef::default(),
-            }
-            match rule {
-                Rule::Cosmetic(_) => {
-                    if let Some(rule) = self.cosmetic_scoped(rule) {
-                        out.push(rule);
-                    }
-                }
-                rule => out.push(rule),
-            }
-        }
-        out
+        let unique = candidates.into_iter().flatten().filter(|rule| seen.insert(identity(raw(rule))));
+        unique.filter_map(|rule| self.cosmetic_scoped(rule)).collect()
     }
 }
 
@@ -1720,8 +1671,8 @@ fn parse(list: &ListSpec, text: &str) -> ParsedList {
     parse_chunked(list, text, PARSE_CHUNK)
 }
 
-/// `parse` with chunks of about `chunk_bytes`, parsed in parallel. The records,
-/// line numbers, and stats are the same whatever the chunk size.
+/// `parse` with chunks of about `chunk_bytes`, parsed in parallel. The records
+/// and stats are the same whatever the chunk size.
 fn parse_chunked(list: &ListSpec, text: &str, chunk_bytes: usize) -> ParsedList {
     let spans = line_spans(text, chunk_bytes);
     // Check once per file instead of rescanning the full file per span.
@@ -1731,7 +1682,7 @@ fn parse_chunked(list: &ListSpec, text: &str, chunk_bytes: usize) -> ParsedList 
     let mut open = None;
     let opens: Vec<Option<u8>> = spans
         .iter()
-        .map(|(range, _, _)| {
+        .map(|(range, _)| {
             let start = open;
             if has_affinity_marker {
                 open = text[range.clone()].lines().filter_map(affinity_directive).last().unwrap_or(open);
@@ -1739,7 +1690,7 @@ fn parse_chunked(list: &ListSpec, text: &str, chunk_bytes: usize) -> ParsedList 
             start
         })
         .collect();
-    let parse = |i: usize| parse_lines(list, text, spans[i].0.clone(), spans[i].1, spans[i].2, opens[i]);
+    let parse = |i: usize| parse_lines(list, text, spans[i].0.clone(), spans[i].1, opens[i]);
     let parts = if spans.len() == 1 { vec![parse(0)] } else { parallel_indices(spans.len(), parse) };
     let mut merged = ParsedList {
         chunks: Vec::with_capacity(parts.len()),
@@ -1759,11 +1710,11 @@ fn parse_chunked(list: &ListSpec, text: &str, chunk_bytes: usize) -> ParsedList 
 }
 
 /// Byte ranges of `text` of about `chunk_bytes` each, ending after a newline,
-/// with `(byte_range, lines_before, line_count)`.
-pub(crate) fn line_spans(text: &str, chunk_bytes: usize) -> Vec<(Range<usize>, u32, usize)> {
+/// with `(byte_range, line_count)`.
+pub(crate) fn line_spans(text: &str, chunk_bytes: usize) -> Vec<(Range<usize>, usize)> {
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
-    let (mut start, mut lines_before) = (0, 0u32);
+    let mut start = 0;
     loop {
         let end = if bytes.len() - start <= chunk_bytes {
             bytes.len()
@@ -1773,8 +1724,7 @@ pub(crate) fn line_spans(text: &str, chunk_bytes: usize) -> Vec<(Range<usize>, u
         };
         let newlines = memchr::memchr_iter(b'\n', &bytes[start..end]).count();
         let line_count = newlines + usize::from(end > start && bytes[end - 1] != b'\n');
-        spans.push((start..end, lines_before, line_count));
-        lines_before += newlines as u32;
+        spans.push((start..end, line_count));
         start = end;
         if start == bytes.len() {
             return spans;
@@ -1782,13 +1732,12 @@ pub(crate) fn line_spans(text: &str, chunk_bytes: usize) -> Vec<(Range<usize>, u
     }
 }
 
-/// The records of the lines of `list.text` in `span`, whose first line is
-/// number `lines_before + 1` and in the affinity block `affinity`.
+/// The records of the lines of `list.text` in `span`, whose first line is in
+/// the affinity block `affinity`.
 fn parse_lines(
     list: &ListSpec,
     full: &str,
     span: Range<usize>,
-    lines_before: u32,
     line_count: usize,
     mut affinity: Option<u8>,
 ) -> ParsedList {
@@ -1800,7 +1749,7 @@ fn parse_lines(
     let mut has_directive = false;
     let mut hosts_only = true;
     // Lines are parsed one at a time so affinity blocks can be tracked.
-    for (n, line) in text.lines().enumerate() {
+    for line in text.lines() {
         if let Some(types) = affinity_directive(line) {
             has_affinity = true;
             affinity = types;
@@ -1810,14 +1759,11 @@ fn parse_lines(
             has_directive = true;
         }
         let offset = line.as_ptr() as usize - full.as_ptr() as usize;
-        let line_no = lines_before + n as u32 + 1;
-        let source = SourceRef { list: 0, line: line_no };
-        if let Some(rule) = parse_one(line, source, list.trusted, &mut stats) {
+        if let Some(rule) = parse_one(line, SourceRef::default(), list.trusted, &mut stats) {
             let in_context = matches!(&rule, Rule::Network(r) if NetworkContext::holds(r));
             hosts_only = hosts_only && matches!(&rule, Rule::Network(r) if is_bare_host(r));
             rules.push(Parsed {
                 offset,
-                line: line_no,
                 identity: identity_in_scope(raw(&rule), &list.scope),
                 shared: is_shared(&rule),
                 network: matches!(&rule, Rule::Network(_)),
@@ -2400,19 +2346,11 @@ mod tests {
                 _ => format!("example.com##.ad-{i}\n"),
             })
             .collect();
-        let list = ListSpec {
-            id: "chunks".into(),
-            text,
-            path: None,
-            cache_key: None,
-            trusted: false,
-            scope: SiteScope::default(),
-            blocks_pages: false,
-        };
-        let records = |parsed: &ParsedList| -> Vec<(usize, u32, u64, bool, bool, Option<u8>)> {
+        let list = one_list_request(&text).lists.remove(0);
+        let records = |parsed: &ParsedList| -> Vec<(usize, u64, bool, bool, Option<u8>)> {
             parsed
                 .records()
-                .map(|p| (p.offset, p.line, p.identity, p.shared, p.network, p.affinity))
+                .map(|p| (p.offset, p.identity, p.shared, p.network, p.affinity))
                 .collect()
         };
         let whole = parse_chunked(&list, &list.text, usize::MAX);
@@ -4513,46 +4451,19 @@ mod tests {
 
     #[test]
     fn cosmetic_target_fingerprint_tracks_held_cosmetic_exceptions() {
-        let mut base = String::new();
-        for i in 0..10 {
-            base.push_str(&format!("||net-{i}.example^\n"));
-        }
-        base.push_str("##.promo-slot\n");
+        let base = (0..10).map(|i| format!("||net-{i}.example^\n")).collect::<String>() + "##.promo-slot\n";
         let with_exc = format!("{base}example.org#@#.promo-slot\n");
 
-        let make = |text: String| PlanRequest {
-            safari: (18, 0),
-            lists: vec![ListSpec {
-                id: "main".into(),
-                text,
-                path: None,
-                cache_key: None,
-                trusted: false,
-                scope: SiteScope::default(),
-                blocks_pages: false,
-            }],
-            targets: vec![
-                TargetSpec { slot: 1, lists: vec![TargetList { list: 0, shard: None }], extras: Vec::new() },
-                TargetSpec { slot: 2, lists: Vec::new(), extras: Vec::new() },
-            ],
-            cosmetics: CosmeticScope::default(),
-            limits: Limits::default(),
-            extras: Vec::new(),
-            known_targets: Vec::new(),
-            cache_pack_outputs_max_bytes: 0,
-            pack_max_concurrency: 0,
-            retain_parse_cache: false,
-            skip_pack: false,
-        };
+        let make = |text: &str| PlanRequest { limits: Limits::default(), ..one_list_request(text) };
 
         clear_pack_cache();
-        let before = Plan::with_cache(make(base), &ParseCache::default());
+        let before = Plan::with_cache(make(&base), &ParseCache::default());
         let ct = before.wide.as_ref().and_then(|w| w.cosmetic_target).expect("dedicated cosmetic slot");
         assert!(before.assigned(ct, 0).is_none(), "cosmetic slot must not directly own the list");
         let fp_before = before.fingerprint(ct, &[]);
 
         clear_pack_cache();
-        let after = Plan::with_cache(make(with_exc), &ParseCache::default());
+        let after = Plan::with_cache(make(&with_exc), &ParseCache::default());
         assert_eq!(after.wide.as_ref().and_then(|w| w.cosmetic_target), Some(ct));
         assert_ne!(after.fingerprint(ct, &[]), fp_before, "cosmetic slot fingerprint must change when held exceptions change");
         let compiled = after.compile_unless(ct, &[], Some(fp_before)).expect("stale cosmetic slot must recompile");
