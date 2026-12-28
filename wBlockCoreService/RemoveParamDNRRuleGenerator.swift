@@ -194,14 +194,39 @@ public enum RemoveParamDNRRuleGenerator {
             }
             guard !regexValues.isEmpty else { return }
             let names = literals.sorted()
+            var tables: (cs: [(bytes: [UInt8], index: Int)]?, ci: [(bytes: [UInt8], index: Int)]?) = (nil, nil)
+            func searchTable(ci: Bool) -> [(bytes: [UInt8], index: Int)] {
+                if let existing = ci ? tables.ci : tables.cs { return existing }
+                let built = names.enumerated().map { idx, name in
+                    var bytes = Array((name + "=").utf8)
+                    if ci { for i in bytes.indices where bytes[i] >= 0x41 && bytes[i] <= 0x5A { bytes[i] &+= 0x20 } }
+                    return (bytes: bytes, index: idx)
+                }.sorted { $0.bytes.lexicographicallyPrecedes($1.bytes) }
+                if ci { tables.ci = built } else { tables.cs = built }
+                return built
+            }
             let namesCost = names.reduce(0) { $0 + $1.utf8.count + 1 }
             var remainingTests = maxRegexNameTests
             var remainingCost = maxRegexNameCost
             let vocabDeadline = ProcessInfo.processInfo.systemUptime + nameVocabularyMatchBudget
             for value in regexValues {
-                let now = ProcessInfo.processInfo.systemUptime
-                guard now < vocabDeadline else { break }
                 guard isNamePrefixRegex(value) else { continue }
+                if let (prefixes, ci) = expandNamePrefixRegex(value) {
+                    let table = searchTable(ci: ci)
+                    var matchedIndices = Set<Int>()
+                    for prefix in prefixes {
+                        var lo = 0, hi = table.count
+                        while lo < hi {
+                            let mid = (lo + hi) >> 1
+                            if table[mid].bytes.lexicographicallyPrecedes(prefix) { lo = mid + 1 } else { hi = mid }
+                        }
+                        while lo < table.count && table[lo].bytes.starts(with: prefix) { matchedIndices.insert(table[lo].index); lo += 1 }
+                    }
+                    matchesByRegex[value] = matchedIndices.sorted().map { names[$0] }
+                    continue
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                guard now < vocabDeadline else { continue }
                 guard names.count <= remainingTests else { continue }
                 let branches = value.utf8.reduce(1) { $0 + ($1 == UInt8(ascii: "|") ? 1 : 0) }
                 let (cost, overflow) = namesCost.multipliedReportingOverflow(by: branches)
@@ -306,8 +331,10 @@ public enum RemoveParamDNRRuleGenerator {
         var sourceRulesInOrder: [DeclarativeRule] = []
         var protectiveRules: [DeclarativeRule] = []
         var redirectRulesByRank: [[DeclarativeRule]] = [[], [], []]
+        var seenSourceRules = Set<DeclarativeRule>()
         sourceRulesInOrder.reserveCapacity(1024)
         protectiveRules.reserveCapacity(128)
+        seenSourceRules.reserveCapacity(1024)
         var generatedSourceRuleCount = customRegexTruncated
 
         var removeParamRules = 0
@@ -319,6 +346,7 @@ public enum RemoveParamDNRRuleGenerator {
         // stripping when the budget is tight; their allow exceptions stay in
         // `protectiveRules` so truncation never widens redirects.
         func admit(_ rule: DeclarativeRule) {
+            guard seenSourceRules.insert(rule).inserted else { return }
             generatedSourceRuleCount += 1
             if sourceRulesInOrder.count < maxGeneratedRules { sourceRulesInOrder.append(rule) }
             if rule.action.type == "allow" {
@@ -639,7 +667,7 @@ public enum RemoveParamDNRRuleGenerator {
     }
 
     /// Bump when the generator's output changes for the same inputs.
-    private static let generationSchema = 17
+    private static let generationSchema = 18
     private static let generationStateFilename = "dnr-generation-state.json"
 
     private final class BuildMarker {}
@@ -1709,14 +1737,64 @@ public enum RemoveParamDNRRuleGenerator {
         value.hasPrefix("/") && value.count > 2 && (value.hasSuffix("/") || value.hasSuffix("/i"))
     }
 
-    private static func isNamePrefixRegex(_ value: String) -> Bool {
-        guard let end = value.lastIndex(of: "/"), value.hasPrefix("/^") else { return false }
-        var body = String(value[value.index(value.startIndex, offsetBy: 2)..<end])
-        if body.hasPrefix("\\??") { body.removeFirst(3) }
-        if body.hasSuffix(".*$") { body.removeLast(3) }
-        if body.hasSuffix("=") { body.removeLast() }
+    private static func namePrefixBody(_ value: String) -> (body: Substring, optionalQuestion: Bool, requiresEquals: Bool, ci: Bool)? {
+        guard value.hasPrefix("/^"), let end = value.lastIndex(of: "/") else { return nil }
+        let flags = value[value.index(after: end)...]
+        guard flags.isEmpty || flags == "i" else { return nil }
+        var body = value[value.index(value.startIndex, offsetBy: 2)..<end]
+        let optionalQuestion = body.hasPrefix("\\??")
+        if optionalQuestion { body = body.dropFirst(3) }
+        if body.hasSuffix(".*$") { body = body.dropLast(3) }
+        let requiresEquals = body.hasSuffix("=")
+        if requiresEquals { body = body.dropLast() }
         // This deliberately excludes value-dependent expressions and lookarounds.
-        return !body.isEmpty && body.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "_-|()".contains($0)) }
+        guard !body.isEmpty, body.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "_-|()".contains($0)) }) else { return nil }
+        return (body, optionalQuestion, requiresEquals, flags == "i")
+    }
+
+    private static func isNamePrefixRegex(_ value: String) -> Bool { namePrefixBody(value) != nil }
+
+    private static func expandNamePrefixRegex(_ value: String, maxBranches: Int = 512) -> (prefixes: [[UInt8]], ci: Bool)? {
+        guard let parsed = namePrefixBody(value) else { return nil }
+        let bytes = Array(parsed.body.utf8)
+        var idx = 0
+        func parseExpr(depth: Int) -> [[UInt8]]? {
+            guard depth <= 32, var out = parseTerm(depth: depth) else { return nil }
+            while idx < bytes.count, bytes[idx] == UInt8(ascii: "|") {
+                idx += 1
+                guard let rhs = parseTerm(depth: depth), out.count + rhs.count <= maxBranches else { return nil }
+                out.append(contentsOf: rhs)
+            }
+            return out
+        }
+        func parseTerm(depth: Int) -> [[UInt8]]? {
+            var acc: [[UInt8]] = [[]]
+            while idx < bytes.count, bytes[idx] != UInt8(ascii: "|") && bytes[idx] != UInt8(ascii: ")") {
+                if bytes[idx] == UInt8(ascii: "(") {
+                    idx += 1
+                    guard let sub = parseExpr(depth: depth + 1), idx < bytes.count, bytes[idx] == UInt8(ascii: ")") else { return nil }
+                    idx += 1
+                    let (prod, overflow) = acc.count.multipliedReportingOverflow(by: sub.count)
+                    guard !overflow, prod <= maxBranches else { return nil }
+                    acc = acc.flatMap { a in sub.map { a + $0 } }
+                } else {
+                    let start = idx
+                    while idx < bytes.count, !"|()".utf8.contains(bytes[idx]) { idx += 1 }
+                    let lit = bytes[start..<idx]
+                    for i in acc.indices { acc[i].append(contentsOf: lit) }
+                }
+            }
+            return acc
+        }
+        guard let expanded = parseTerm(depth: 0), idx == bytes.count else { return nil }
+        var seen = Set<[UInt8]>(), prefixes: [[UInt8]] = []
+        for var p in expanded {
+            if parsed.ci { for i in p.indices where p[i] >= 0x41 && p[i] <= 0x5A { p[i] &+= 0x20 } }
+            if parsed.requiresEquals { p.append(UInt8(ascii: "=")) }
+            if seen.insert(p).inserted { prefixes.append(p) }
+            if parsed.optionalQuestion { let qp = [UInt8(ascii: "?")] + p; if seen.insert(qp).inserted { prefixes.append(qp) } }
+        }
+        return (prefixes, parsed.ci)
     }
 
     static func compileRegex(_ pattern: String, options: NSRegularExpression.Options = []) -> NSRegularExpression? {

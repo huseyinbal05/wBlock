@@ -154,7 +154,10 @@ enum RuleText {
 
     /// Whether `text` holds `needle`, ignoring ASCII case. `needle` is lowercase ASCII.
     static func containsIgnoringASCIICase<S: StringProtocol>(_ text: S, _ needle: StaticString) -> Bool {
-        let target = UnsafeBufferPointer(start: needle.utf8Start, count: needle.utf8CodeUnitCount)
+        containsIgnoringASCIICase(text, UnsafeBufferPointer(start: needle.utf8Start, count: needle.utf8CodeUnitCount))
+    }
+
+    static func containsIgnoringASCIICase<S: StringProtocol>(_ text: S, _ target: UnsafeBufferPointer<UInt8>) -> Bool {
         func search(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
             guard bytes.count >= target.count else { return target.isEmpty }
             var start = 0

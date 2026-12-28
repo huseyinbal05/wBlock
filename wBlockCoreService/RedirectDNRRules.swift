@@ -83,21 +83,172 @@ extension RemoveParamDNRRuleGenerator {
         "gif": ["image"], "png": ["image"], "mp3": ["media"], "mp4": ["media"],
     ]
 
+    private static let redirectTypeBit: [String: UInt16] = [
+        "script": 1 << 0, "xmlhttprequest": 1 << 1, "image": 1 << 2, "stylesheet": 1 << 3,
+        "font": 1 << 4, "media": 1 << 5, "sub_frame": 1 << 6, "ping": 1 << 7, "other": 1 << 8,
+    ]
+    private static let allRedirectTypesMask: UInt16 = (1 << 9) - 1
+
+    private static func redirectTypeMask(_ types: [String]?) -> UInt16 {
+        (types ?? []).reduce(0) { $0 | (redirectTypeBit[$1] ?? 0) }
+    }
+
+    private static func containsBytes(_ haystack: [UInt8], _ needle: ArraySlice<UInt8>) -> Bool {
+        guard !needle.isEmpty else { return true }
+        guard haystack.count >= needle.count else { return false }
+        return haystack.withUnsafeBytes { h in
+            needle.withUnsafeBytes { n in memmem(h.baseAddress!, h.count, n.baseAddress!, n.count) != nil }
+        }
+    }
+
+    private static func lowerSlice(_ s: Substring) -> Substring {
+        s.utf8.contains(where: { $0 >= 0x41 && $0 <= 0x5A }) ? RuleText.lowercased(s)[...] : s
+    }
+
+    private static func longestLiteralAnchor(_ bytes: [UInt8]) -> ArraySlice<UInt8> {
+        bytes.split(whereSeparator: { $0 == UInt8(ascii: "*") || $0 == UInt8(ascii: "^") })
+            .max(by: { $0.count < $1.count }) ?? []
+    }
+
+    private static func parentSet(of hosts: Set<Substring>) -> Set<Substring> {
+        hosts.isEmpty ? [] : Set(hosts.flatMap { selfAndParents(of: String($0)) })
+    }
+
+    private static func redirectTypeOptionBit(_ s: Substring) -> UInt16? {
+        switch lowerSlice(s) {
+        case "script": return 1 << 0
+        case "xmlhttprequest", "xhr": return 1 << 1
+        case "image": return 1 << 2
+        case "stylesheet", "css": return 1 << 3
+        case "font": return 1 << 4
+        case "media": return 1 << 5
+        case "subdocument", "sub_frame", "frame": return 1 << 6
+        case "ping": return 1 << 7
+        case "other": return 1 << 8
+        case "doc", "document", "main_frame", "websocket", "object", "object-subrequest": return 0
+        default: return nil
+        }
+    }
+
+    private static func hasSelfOrParent(_ host: Substring, in set: Set<Substring>) -> Bool {
+        var cur = host
+        while true {
+            if set.contains(cur) { return true }
+            guard let dot = cur.firstIndex(of: ".") else { return false }
+            cur = cur[cur.index(after: dot)...]
+        }
+    }
+
+    private static func anchoredHostSlice<S: StringProtocol>(_ pattern: S) -> Substring? where S.SubSequence == Substring {
+        guard pattern.hasPrefix("||") else { return nil }
+        let rest = pattern.dropFirst(2), utf8 = rest.utf8
+        var end = utf8.startIndex, len = 0, hasDot = false, hasUpper = false
+        while end < utf8.endIndex {
+            let b = utf8[end]
+            if b >= 0x80 {
+                let stop = rest.firstIndex { "^/$|?*:".contains($0) } ?? rest.endIndex
+                guard rest[..<stop].utf8.count <= maxDomainLength else { return nil }
+                let lowered = rest[..<stop].lowercased()
+                return lowered.contains(".") && lowered.utf8.count <= maxDomainLength ? lowered[...] : nil
+            }
+            if b == 0x5E || b == 0x2F || b == 0x24 || b == 0x7C || b == 0x3F || b == 0x2A || b == 0x3A { break }
+            if b == 0x2E { hasDot = true }
+            if b >= 0x41 && b <= 0x5A { hasUpper = true }
+            len += 1
+            guard len <= maxDomainLength else { return nil }
+            utf8.formIndex(after: &end)
+        }
+        guard hasDot else { return nil }
+        let slice = rest[..<end]
+        return hasUpper ? RuleText.lowercased(slice)[...] : slice
+    }
+
+    /// Pre-filters plain exceptions that do not touch any hosted redirect
+    /// before parsing options or building domain indexes.
+    private static func plainOptionMatchesHostless(
+        _ plain: Substring, hostlessTypeMask: UInt16, hostlessPatternlessMask: UInt16,
+        hostlessAnchors: [(mask: UInt16, anchor: [UInt8])],
+        hasGlobalHostless: Bool, hostlessSites: Set<Substring>, hostlessSiteParents: Set<Substring>
+    ) -> Bool {
+        let body = plain.dropFirst(2)
+        let dollar = body.lastIndex(of: "$")
+        var incMask: UInt16 = 0, excMask: UInt16 = 0, hasInc = false
+        var domainVal: Substring?
+        var domainCount = 0
+        if let dollar {
+            let opts = body[body.index(after: dollar)...]
+            var start = opts.startIndex
+            while true {
+                let comma = opts[start...].firstIndex(of: ",") ?? opts.endIndex
+                let opt = RuleText.trimmed(opts[start..<comma])
+                if !opt.isEmpty {
+                    let eq = opt.firstIndex(of: "=")
+                    let name = lowerSlice(RuleText.trimmed(eq.map { opt[..<$0] } ?? opt))
+                    if name == "badfilter" {
+                        guard eq == nil else { return false }
+                        return true
+                    } else if name == "domain" || name == "from" {
+                        guard eq != nil else { return false }
+                        domainCount += 1
+                        domainVal = eq.map { opt[opt.index(after: $0)...] }
+                    } else if name == "important" {
+                        guard eq == nil else { return false }
+                    } else if eq != nil {
+                        return false
+                    } else if domainType(name) != nil {
+                        // Party restrictions only narrow, checked later in RedirectException.
+                    } else {
+                        let neg = name.first == "~"
+                        guard let bit = redirectTypeOptionBit(neg ? name.dropFirst() : name) else { return false }
+                        if neg {
+                            excMask |= bit
+                        } else {
+                            hasInc = true
+                            incMask |= bit
+                        }
+                    }
+                }
+                if comma == opts.endIndex { break }
+                start = opts.index(after: comma)
+            }
+        }
+        if domainCount > 1 { return false }
+        let mask = (hasInc ? incMask : allRedirectTypesMask) & ~excMask
+        guard (mask & hostlessTypeMask) != 0 else { return false }
+        if domainCount == 1, let domainVal {
+            if domainVal.utf8.contains(UInt8(ascii: "~")) { return false }
+            if !hasGlobalHostless {
+                var matched = false
+                var domStart = domainVal.startIndex
+                while true {
+                    let bar = domainVal[domStart...].firstIndex(of: "|") ?? domainVal.endIndex
+                    let d = RuleText.trimmed(domainVal[domStart..<bar])
+                    if d.utf8.contains(where: { $0 >= 0x80 }) { matched = true; break }
+                    if !d.isEmpty {
+                        let low = lowerSlice(d)
+                        if hostlessSiteParents.contains(low) || hasSelfOrParent(low, in: hostlessSites) { matched = true; break }
+                    }
+                    if bar == domainVal.endIndex { break }
+                    domStart = domainVal.index(after: bar)
+                }
+                guard matched else { return false }
+            }
+        }
+        if (mask & hostlessPatternlessMask) != 0 { return true }
+        let pat = body[..<(dollar ?? body.endIndex)]
+        return hostlessAnchors.contains { item in
+            (mask & item.mask) != 0 && item.anchor.withUnsafeBufferPointer { RuleText.containsIgnoringASCIICase(pat, $0) }
+        }
+    }
+
     private static func isNetworkRuleLine(_ line: String) -> Bool {
         !line.isEmpty && !line.hasPrefix("!") && !line.hasPrefix("[")
             && (!line.utf8.contains(UInt8(ascii: "#"))
                 || !["##", "#@#", "#%#", "#$#", "#?#"].contains(where: line.contains))
     }
 
-    /// DNR type of a resource-type option, including types no stand-in serves.
-    private static func requestType(_ option: String) -> String? {
-        // Keep unsupported types for comparing exception scopes only.
-        if option == "object" || option == "object-subrequest" { return option }
-        return redirectTypeMap[option] ?? resourceTypeMap[option]?.first
-    }
-
-    private static func domainType(_ option: String) -> String? {
-        switch option {
+    private static func domainType<S: StringProtocol>(_ option: S) -> String? where S.SubSequence == Substring {
+        switch option[...] {
         case "third-party", "3p", "~first-party", "~1p": return "thirdParty"
         case "~third-party", "~3p", "first-party", "1p": return "firstParty"
         default: return nil
@@ -161,9 +312,9 @@ extension RemoveParamDNRRuleGenerator {
                           case "domain": return option.value != nil
                           case "important": return option.value == nil
                           default:
-                              let name = option.name.hasPrefix("~") ? String(option.name.dropFirst()) : option.name
+                              let name = option.name.hasPrefix("~") ? option.name.dropFirst() : option.name[...]
                               return option.value == nil && (RemoveParamDNRRuleGenerator.domainType(option.name) != nil
-                                  || RemoveParamDNRRuleGenerator.requestType(name) != nil)
+                                  || RemoveParamDNRRuleGenerator.redirectTypeOptionBit(name) != nil)
                           }
                       })
                 else { return nil }
@@ -180,19 +331,7 @@ extension RemoveParamDNRRuleGenerator {
 
     /// `host` of a `||host…` pattern, bounded to valid DNS host length.
     static func anchoredHost<S: StringProtocol>(_ pattern: S) -> String? where S.SubSequence == Substring {
-        guard pattern.hasPrefix("||") else { return nil }
-        let rest = pattern.dropFirst(2)
-        let host: String
-        if rest.utf8.allSatisfy({ $0 < 0x80 }) {
-            let end = rest.utf8.firstIndex { "^/$|?*:".utf8.contains($0) } ?? rest.endIndex
-            guard rest[..<end].utf8.count <= maxDomainLength else { return nil }
-            host = RuleText.lowercased(rest[..<end])
-        } else {
-            let end = rest.firstIndex { "^/$|?*:".contains($0) } ?? rest.endIndex
-            guard rest[..<end].utf8.count <= maxDomainLength else { return nil }
-            host = rest[..<end].lowercased()
-        }
-        return host.contains(".") && host.utf8.count <= maxDomainLength ? host : nil
+        anchoredHostSlice(pattern).map(String.init)
     }
 
     private static func isSameOrParent(_ parent: String, of host: String) -> Bool {
@@ -271,15 +410,20 @@ extension RemoveParamDNRRuleGenerator {
         var parsedSources: [[RedirectLine]] = []
         var hostBlocks: [HostBlocks] = []
         var badfilters = Set<String>()
-        var exceptions: [RedirectLine] = []
+        // Kept separate so `line.identity` is skipped when no plain `$badfilter` exists.
+        var plainBadfilters = Set<String>()
+        var exceptions: [(line: RedirectLine, touchesHosted: Bool)] = []
         var plainExceptions: [Substring] = []
         var uriTransformBadfilters = Set<String>()
         var uriTransformLines: [URITransformLine] = []
         for (sourceIndex, source) in sources.enumerated() {
             var parsed: [RedirectLine] = []
             var blocks = HostBlocks()
+            let hasConditional = RuleText.contains(source, "redirect-rule")
+            let hasRedirect = hasConditional || RuleText.contains(source, "redirect")
+            let hasURITransform = RuleText.contains(source, "uritransform")
             for rawLine in source.split(whereSeparator: \.isNewline) {
-                if RuleText.contains(rawLine, "uritransform"),
+                if hasURITransform, RuleText.contains(rawLine, "uritransform"),
                    !RuleText.contains(rawLine, "redirect"),
                    let transform = URITransformLine(rawLine) {
                     if !scopedSources.contains(sourceIndex) && !untrustedSources.contains(sourceIndex) {
@@ -291,11 +435,11 @@ extension RemoveParamDNRRuleGenerator {
                     }
                     continue
                 }
-                let candidate = RuleText.contains(rawLine, "redirect") ? RedirectLine(rawLine) : nil
+                let candidate = hasRedirect && RuleText.contains(rawLine, "redirect") ? RedirectLine(rawLine) : nil
                 let line = candidate?.isPlain == false ? candidate : nil
                 if line == nil {
                     let plain = RuleText.trimmed(rawLine)
-                    blocks.add(plain)
+                    if hasConditional { blocks.add(plain) }
                     if plain.hasPrefix("@@"), !scopedSources.contains(sourceIndex) {
                         plainExceptions.append(plain)
                     }
@@ -306,7 +450,7 @@ extension RemoveParamDNRRuleGenerator {
                 } else if scopedSources.contains(sourceIndex) {
                     continue
                 } else if line.isException || line.token == "none" {
-                    exceptions.append(line)
+                    exceptions.append((line, true))
                 } else {
                     parsed.append(line)
                 }
@@ -314,16 +458,65 @@ extension RemoveParamDNRRuleGenerator {
             parsedSources.append(parsed)
             hostBlocks.append(blocks)
         }
-        // A hostless directive can overlap a plain exception on any host,
-        // including one with no domain option. Filter by host only when safe.
-        let hosts = Set(parsedSources.joined().map { anchoredHost($0.pattern) })
-        let parents = hosts.isEmpty ? Set<String>() : Set(hosts.compactMap { $0 }.flatMap { selfAndParents(of: $0).map(String.init) })
+        var rules: [DeclarativeRule] = []
+        var seen = Set<DeclarativeRule>()
+        var skipped = 0
+        var exceptionCount = 0
+        var validSources: [[(path: String, condition: RuleCondition, pattern: HostPattern, important: Bool)]] = []
+        for (i, lines) in parsedSources.enumerated() {
+            var valid: [(path: String, condition: RuleCondition, pattern: HostPattern, important: Bool)] = []
+            for line in lines where badfilters.isEmpty || !badfilters.contains(line.identity) {
+                guard !line.isConditional || hostBlocks[i].blocksWholeHost(line),
+                      let path = line.token.flatMap({ RedirectResourceCatalog.paths[$0] }),
+                      let cond = redirectCondition(for: line, path: path) else { skipped += 1; continue }
+                valid.append((path, cond, HostPattern(line.pattern), line.options.contains { $0.name == "important" }))
+            }
+            validSources.append(valid)
+        }
+        var hostedHosts = Set<Substring>(), hasHostless = false, hostlessTypeMask: UInt16 = 0
+        // Longest literal substring per hostless rule for fast pre-filtering; overflow falls back to patternless mask.
+        var hostlessPatternlessMask: UInt16 = 0, hostlessAnchors: [(mask: UInt16, anchor: [UInt8])] = []
+        var hostlessSites = Set<Substring>(), hasGlobalHostless = false
+        for lines in validSources {
+            for dir in lines {
+                if let host = dir.pattern.host {
+                    hostedHosts.insert(host[...])
+                } else {
+                    let typeMask = redirectTypeMask(dir.condition.resourceTypes)
+                    hasHostless = true
+                    hostlessTypeMask |= typeMask
+                    if let doms = dir.condition.domains {
+                        for d in doms { hostlessSites.insert(d[...]) }
+                    } else {
+                        hasGlobalHostless = true
+                    }
+                    let anchor = longestLiteralAnchor(dir.pattern.textBytes)
+                    if !anchor.isEmpty, hostlessAnchors.count < 256 {
+                        hostlessAnchors.append((typeMask, Array(anchor)))
+                    } else {
+                        hostlessPatternlessMask |= typeMask
+                    }
+                }
+            }
+        }
+        let hostedParents = parentSet(of: hostedHosts)
+        let hostlessSiteParents = parentSet(of: hostlessSites)
         for plain in plainExceptions {
-            if !hosts.contains(nil), let host = anchoredHost(plain.dropFirst(2)),
-               !parents.contains(host), !selfAndParents(of: host).contains(where: { hosts.contains(String($0)) }) { continue }
+            let host = anchoredHostSlice(plain.dropFirst(2))
+            let touchesHosted = host.map { hostedParents.contains($0) || hasSelfOrParent($0, in: hostedHosts) } ?? true
+            if !touchesHosted {
+                guard hasHostless, plainOptionMatchesHostless(
+                    plain, hostlessTypeMask: hostlessTypeMask, hostlessPatternlessMask: hostlessPatternlessMask,
+                    hostlessAnchors: hostlessAnchors, hasGlobalHostless: hasGlobalHostless,
+                    hostlessSites: hostlessSites, hostlessSiteParents: hostlessSiteParents
+                ) else { continue }
+            }
             guard let line = RedirectLine(plain) else { continue }
-            if line.isBadfilter { badfilters.insert(line.identity) }
-            else { exceptions.append(line) }
+            if line.isBadfilter {
+                plainBadfilters.insert(line.identity)
+            } else {
+                exceptions.append((line, touchesHosted))
+            }
         }
 
         var redirectExceptions: [RedirectException] = []
@@ -332,8 +525,11 @@ extension RemoveParamDNRRuleGenerator {
         var plainAt: [String: [RedirectException]] = [:]
         var narrowByHost: [String: [RedirectException]] = [:]
         var narrow: [RedirectException] = []
-        for line in exceptions where !badfilters.contains(line.identity) {
-            guard let exception = RedirectException(line) else { continue }
+        var narrowByType = [[Int]](repeating: [], count: 9)
+        for (line, touchesHosted) in exceptions {
+            if line.isPlain ? (!plainBadfilters.isEmpty && plainBadfilters.contains(line.identity))
+                            : (!badfilters.isEmpty && badfilters.contains(line.identity)) { continue }
+            guard let exception = RedirectException(line, buildIndex: touchesHosted) else { continue }
             guard exception.isPlain else {
                 if exception.namesResource && exception.path == nil { continue }
                 let pathKey = exception.namesResource ? (exception.path ?? "") : ""
@@ -347,35 +543,31 @@ extension RemoveParamDNRRuleGenerator {
                 }
                 continue
             }
-            plainAt[exception.pattern.host ?? exception.pattern.text, default: []].append(exception)
+            if touchesHosted { plainAt[exception.pattern.host ?? exception.pattern.text, default: []].append(exception) }
             guard !exception.pattern.text.isEmpty else { continue }
-            if hosts.contains(nil) { narrow.append(exception) }
+            let hlMask = exception.liftedTypesMask & hostlessTypeMask
+            if hlMask != 0 {
+                let idx = narrow.count
+                narrow.append(exception)
+                for bit in 0..<9 where (hlMask & (1 << bit)) != 0 { narrowByType[bit].append(idx) }
+            }
             if let host = exception.pattern.host {
-                for parent in selfAndParents(of: host) where hosts.contains(String(parent)) {
+                for parent in selfAndParents(of: host) where hostedHosts.contains(parent) {
                     narrowByHost[String(parent), default: []].append(exception)
                 }
             }
         }
 
-        var rules: [DeclarativeRule] = []
-        var seen = Set<DeclarativeRule>()
-        var skipped = 0
-        var exceptionCount = 0
         var checkBudget = maxRedirectExceptionChecks
         var excludedDomainBudget = maxTotalRedirectExcludedDomains
-        for (index, lines) in parsedSources.enumerated() {
-            for line in lines where !badfilters.contains(line.identity) {
-                guard rules.count < maxGeneratedRules,
-                      !line.isConditional || hostBlocks[index].blocksWholeHost(line),
-                      let token = line.token,
-                      let path = RedirectResourceCatalog.paths[token],
-                      var condition = redirectCondition(for: line, path: path)
-                else {
+        for lines in validSources {
+            for dir in lines {
+                guard rules.count < maxGeneratedRules else {
                     skipped += 1
                     continue
                 }
-                let important = line.options.contains { $0.name == "important" }
-                let pattern = HostPattern(line.pattern)
+                let path = dir.path, pattern = dir.pattern, important = dir.important
+                var condition = dir.condition
                 let site = pattern.host.flatMap(WBEngine.registrableDomain)
                 var keys = pattern.host.map { selfAndParents(of: $0).map(String.init) } ?? [pattern.text]
                 if keys != [""] { keys.append("") }
@@ -413,22 +605,40 @@ extension RemoveParamDNRRuleGenerator {
                 )
                 // A single directive can need many allow rules. Skip the directive
                 // as a unit if it would exceed capacity or comparison budgets.
-                let candidates = pattern.host.map { narrowByHost[$0] ?? [] } ?? narrow
                 let remainingRules = maxGeneratedRules - rules.count
                 let limit = pattern.host == nil ? min(128, remainingRules - 1) : (remainingRules - 1)
                 var allows: [DeclarativeRule] = []
                 var allowBudgetExceeded = false
+                let dirMask = redirectTypeMask(rule.condition.resourceTypes)
                 let dirDomainIndex = rule.condition.domains.map(DomainIndex.init)
                 let dirExcludedSet = rule.condition.excludedDomains.map(Set.init)
-                for candidate in candidates {
+                let hasPath = pattern.host == nil && !pattern.text.isEmpty
+                let isPureLiteral = hasPath && !pattern.textBytes.contains(UInt8(ascii: "*")) && !pattern.textBytes.contains(UInt8(ascii: "^"))
+                let wildcardBytes: [UInt8] = hasPath && !isPureLiteral ? Array(("*" + pattern.text).utf8) : []
+                let literalAnchor: ArraySlice<UInt8> = isPureLiteral ? pattern.textBytes[...] : (hasPath ? longestLiteralAnchor(pattern.textBytes) : [])
+                func test(_ candidate: RedirectException) -> Bool {
                     checkBudget -= 1
-                    if checkBudget < 0 { allowBudgetExceeded = true; break }
+                    if checkBudget < 0 { allowBudgetExceeded = true; return false }
                     guard let allow = redirectAllowRule(
                         for: candidate, against: pattern, important: important, condition: rule.condition,
-                        dirDomainIndex: dirDomainIndex, dirExcludedSet: dirExcludedSet
-                    ) else { continue }
+                        dirTypeMask: dirMask, dirDomainIndex: dirDomainIndex, dirExcludedSet: dirExcludedSet,
+                        wildcardBytes: wildcardBytes, isPureLiteral: isPureLiteral, literalAnchor: literalAnchor
+                    ) else { return true }
                     allows.append(allow)
-                    if allows.count > limit { allowBudgetExceeded = true; break }
+                    if allows.count > limit { allowBudgetExceeded = true; return false }
+                    return true
+                }
+                if let host = pattern.host {
+                    for candidate in narrowByHost[host] ?? [] where !test(candidate) { break }
+                } else if dirMask.nonzeroBitCount == 1 {
+                    for idx in narrowByType[dirMask.trailingZeroBitCount] where !test(narrow[idx]) { break }
+                } else {
+                    var seenIdx = Set<Int>()
+                    outer: for bit in 0..<9 where (dirMask & (1 << bit)) != 0 {
+                        for idx in narrowByType[bit] where seenIdx.insert(idx).inserted {
+                            if !test(narrow[idx]) { break outer }
+                        }
+                    }
                 }
                 let excludedCost = (rule.condition.excludedDomains?.count ?? 0)
                     + allows.reduce(0) { $0 + ($1.condition.excludedDomains?.count ?? 0) }
@@ -458,14 +668,16 @@ extension RemoveParamDNRRuleGenerator {
     /// A lowercased pattern, its `||host`, and the bytes that follow that host.
     private struct HostPattern {
         let text: String
+        let textBytes: [UInt8]
         let host: String?
         let tail: [UInt8]
 
         init(_ pattern: String) {
-            let trimmed = pattern.trimmingCharacters(in: .whitespaces)
-            text = trimmed == "*" ? "" : trimmed.lowercased()
+            let trimmed = RuleText.trimmed(pattern)
+            text = trimmed == "*" ? "" : RuleText.lowercased(trimmed)
+            textBytes = Array(text.utf8)
             host = anchoredHost(trimmed)
-            tail = Array(text.utf8.dropFirst(host.map { 2 + $0.utf8.count } ?? text.utf8.count))
+            tail = Array(textBytes.dropFirst(host.map { 2 + $0.utf8.count } ?? textBytes.count))
         }
     }
 
@@ -485,52 +697,56 @@ extension RemoveParamDNRRuleGenerator {
         let party: String?
         /// The registrable domain of each excepted domain, when `party` is set.
         let exceptedSites: [String?]
-        /// Empty when the exception names no resource type.
-        private var types = Set<String>()
-        private var excludedTypes = Set<String>()
+        let liftedTypesMask: UInt16
 
         /// Nil for a plain exception scoped only to sites a condition cannot
         /// name (`site.*`). Dropping the directive everywhere for it would
         /// cost far more than the exception covers.
-        init?(_ line: RedirectLine) {
+        init?(_ line: RedirectLine, buildIndex: Bool = true) {
             let token = line.token == "none" ? nil : line.token
             namesResource = token != nil
             path = token.flatMap { RedirectResourceCatalog.paths[$0] }
-            rawPattern = line.pattern.trimmingCharacters(in: .whitespaces)
-            pattern = HostPattern(line.pattern)
             let scopes = line.options.filter { $0.name == "domain" || $0.name == "from" }
-            let domains = scopes.count == 1 ? scopes[0].value.map {
-                $0.split(separator: "|", omittingEmptySubsequences: false)
-                    .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
-            } : nil
             isPlain = line.isPlain
             if isPlain, !scopes.isEmpty {
                 // Exclusions cannot be represented by subtracting the included sites.
                 guard scopes.count == 1, let scope = scopes[0].value.flatMap(redirectDomainScope),
                       scope.excluded == nil, scope.included != nil else { return nil }
                 excepted = scope.included
-            } else if let rawDomains = domains {
+            } else if !isPlain, scopes.count == 1, let raw = scopes[0].value {
+                let rawDomains = raw.split(separator: "|", omittingEmptySubsequences: false)
+                    .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
                 let converted = rawDomains.compactMap(asciiDomain)
                 excepted = converted.count == rawDomains.count ? converted : nil
             } else {
                 excepted = nil
             }
-            exceptedIndex = excepted.map(DomainIndex.init)
+            var incMask: UInt16 = 0, excMask: UInt16 = 0, hasInc = false
+            for option in line.options {
+                let isNeg = option.name.hasPrefix("~")
+                if let bit = redirectTypeOptionBit(isNeg ? option.name.dropFirst() : option.name[...]) {
+                    if isNeg {
+                        excMask |= bit
+                    } else {
+                        hasInc = true
+                        incMask |= bit
+                    }
+                }
+            }
+            rawPattern = line.pattern.trimmingCharacters(in: .whitespaces)
+            pattern = HostPattern(line.pattern)
+            // `exceptedIndex` and `exceptedSites` are only used by `apply(...)` (which runs on
+            // `plainAt`, populated only when `touchesHosted` is true); `DomainIndex.intersect` indexes lazily.
+            exceptedIndex = buildIndex ? excepted.map(DomainIndex.init) : nil
             isImportant = line.options.contains { $0.name == "important" }
             matchCase = line.options.contains { $0.name == "match-case" }
             party = line.options.lazy.compactMap { domainType($0.name) }.first
-            exceptedSites = party == nil ? [] : (excepted ?? []).map(WBEngine.registrableDomain)
-            for option in line.options {
-                if option.name.hasPrefix("~") {
-                    if let type = requestType(String(option.name.dropFirst())) { excludedTypes.insert(type) }
-                } else if let type = requestType(option.name) {
-                    types.insert(type)
-                }
-            }
+            exceptedSites = (buildIndex && party != nil) ? (excepted ?? []).map(WBEngine.registrableDomain) : []
+            liftedTypesMask = isPlain ? ((hasInc ? incMask : allRedirectTypesMask) & ~excMask) : 0
         }
 
         func lifts(type: String) -> Bool {
-            (types.isEmpty || types.contains(type)) && !excludedTypes.contains(type)
+            (liftedTypesMask & (redirectTypeBit[type] ?? 0)) != 0
         }
 
         /// Whether a plain exception matches every URL the directive matches.
@@ -668,41 +884,32 @@ extension RemoveParamDNRRuleGenerator {
         against directive: HostPattern,
         important: Bool,
         condition: RuleCondition,
+        dirTypeMask: UInt16,
         dirDomainIndex: DomainIndex?,
-        dirExcludedSet: Set<String>?
+        dirExcludedSet: Set<String>?,
+        wildcardBytes: [UInt8],
+        isPureLiteral: Bool,
+        literalAnchor: ArraySlice<UInt8>
     ) -> DeclarativeRule? {
-        guard exception.isPlain, exception.isImportant || !important, !exception.covers(directive) else {
-            return nil
-        }
+        guard exception.isPlain, exception.isImportant || !important, (exception.liftedTypesMask & dirTypeMask) != 0 else { return nil }
+        if let dirParty = condition.domainType, let excParty = exception.party, dirParty != excParty { return nil }
         if let directiveHost = directive.host {
             guard let exceptionHost = exception.pattern.host,
                   isSameOrParent(directiveHost, of: exceptionHost),
                   pathCovers(directive.tail, exception.pattern.tail)
             else { return nil }
         } else if !directive.text.isEmpty {
-            // A path-only redirect must not create allows for unrelated URLs.
-            guard pathCovers(Array(("*" + directive.text).utf8), Array(exception.pattern.text.utf8)) else { return nil }
+            if !literalAnchor.isEmpty { guard containsBytes(exception.pattern.textBytes, literalAnchor) else { return nil } }
+            if !isPureLiteral { guard pathCovers(wildcardBytes, exception.pattern.textBytes) else { return nil } }
         }
+        guard !exception.covers(directive) else { return nil }
         let raw = exception.rawPattern
         guard !(raw.hasPrefix("/") && raw.hasSuffix("/") && raw.count > 1),
               raw.allSatisfy(\.isASCII),
               let urlFilter = normalizeURLFilterPattern(raw)
         else { return nil }
 
-        let sharedTypes = (condition.resourceTypes ?? []).filter { exception.lifts(type: $0) }
-        guard !sharedTypes.isEmpty else { return nil }
-
-        if let dirParty = condition.domainType, let excParty = exception.party, dirParty != excParty {
-            return nil
-        }
-        let resolvedParty = condition.domainType ?? exception.party
-
         var allowCondition = RuleCondition()
-        allowCondition.urlFilter = urlFilter
-        allowCondition.isUrlFilterCaseSensitive = exception.matchCase
-        allowCondition.resourceTypes = sharedTypes
-        allowCondition.domainType = resolvedParty
-
         switch (condition.domains, exception.excepted) {
         case let (dirIncluded?, excIncluded?):
             let intersected = DomainIndex.intersect(dirIncluded, excIncluded, aIndex: dirDomainIndex, bIndex: exception.exceptedIndex)
@@ -715,10 +922,15 @@ extension RemoveParamDNRRuleGenerator {
                 excIncluded.filter { !selfAndParents(of: $0).contains { excl.contains(String($0)) } }
             } ?? excIncluded
             guard !kept.isEmpty else { return nil }
-            allowCondition.domains = Array(Set(kept)).sorted()
+            allowCondition.domains = kept
         case (nil, nil):
             allowCondition.excludedDomains = condition.excludedDomains
         }
+
+        allowCondition.urlFilter = urlFilter
+        allowCondition.isUrlFilterCaseSensitive = exception.matchCase
+        allowCondition.resourceTypes = (condition.resourceTypes ?? []).filter { exception.lifts(type: $0) }
+        allowCondition.domainType = condition.domainType ?? exception.party
 
         return DeclarativeRule(
             id: 0,

@@ -98,6 +98,20 @@ struct DNRRulesSuite {
         let ways = String(repeating: "(a|a)", count: 26), repName = String(repeating: "a", count: 26)
         let slowName = G.generateRules(from: "$removeparam=/^\(ways)b/\n$removeparam=\(repName)b\n$removeparam=\(repName)c")
         expect(slowName.rules.count == 2 && slowName.summary.skippedRules == 1, "bounded NameVocabulary regex")
+        let dedup = G.generateRules(from: "$removeparam=utm_source\n$removeparam=utm_source\n$removeparam=/^utm_/")
+        expect(Set(dedup.rules.map { var r = $0; r.id = 0; return r }).count == 19 && dedup.rules.count == 19, "duplicate removeparam rules deduplicated")
+        let litNames = (0..<1_500).map { "$removeparam=trk_\($0)_p" }
+            + ["$removeparam=exact_p", "$removeparam=exact_p2", "$removeparam=grp_a_1", "$removeparam=grp_b_1", "$removeparam=head_1", "$removeparam=x_tail_1", "$removeparam=pk_test", "$removeparam=mtm_test"]
+        let rxLines = (0..<420).map { "||rx.example^$removeparam=/^trk_\($0)_/" }
+            + ["||rx.example^$removeparam=/^\\??(pk_|mtm_).*$/i", "||rx.example^$removeparam=/^exact_p=/", "||rx.example^$removeparam=/^grp_(a|b)_/", "||rx.example^$removeparam=/^head_|tail_/"]
+        let rxStart = Date()
+        let fastRx = G.generateRules(from: (litNames + rxLines).joined(separator: "\n"))
+        let rxOnly = Set(fastRx.rules.compactMap(\.condition.urlFilter).filter { $0.hasPrefix("||rx.example^*") })
+        expect(Date().timeIntervalSince(rxStart) < 1.0 && fastRx.summary.skippedRules == 0
+               && rxOnly.contains("||rx.example^*^trk_419_p=") && rxOnly.contains("||rx.example^*^pk_test=") && rxOnly.contains("||rx.example^*^mtm_test=")
+               && rxOnly.contains("||rx.example^*^exact_p=") && !rxOnly.contains("||rx.example^*^exact_p2=")
+               && rxOnly.contains("||rx.example^*^grp_a_1=") && rxOnly.contains("||rx.example^*^grp_b_1=")
+               && rxOnly.contains("||rx.example^*^head_1=") && rxOnly.contains("||rx.example^*^x_tail_1="), "fast prefix regex expansion without drops")
         // Value-specific & entity-only $removeparam exceptions (HE91265D, U5NQULIZ)
         expectEqual(G.generateRules(from: "$removeparam=x\n@@$removeparam=zzz").rules.map(\.action.type), ["redirect"], "unused value exception emits no allow")
         let subEx = G.generateRules(from: "$removeparam=x\n@@||example.com^$removeparam=x\n$removeparam=y").rules
@@ -796,6 +810,15 @@ struct DNRRulesSuite {
                && compat.first { $0.condition.urlFilter == "||doubleclick.net^" }?.condition.excludedDomains == ["adblock.turtlecute.org"]
                && gs.condition.excludedDomains == ["adblock-tester.com", "adblock.turtlecute.org", "checkadblock.ru"]
                && G.carveOutLine(for: gs) == "@@||pagead2.googlesyndication.com^$xmlhttprequest,domain=~adblock-tester.com|~adblock.turtlecute.org|~checkadblock.ru,important", "compat exclusions & carve-out")
+
+        let hostlessLines = ["*$media,redirect=noopmp3-0.1s,domain=stream.example", "/widget.js$script,redirect=noopjs", "*$image,redirect=1x1.gif", "*$image,redirect=1x1.gif,badfilter",
+                             "@@||media.stream.example^$media,domain=sub.stream.example", "@@||parent.example^$media,domain=example", "@@||cdn.example/widget.js$script",
+                             "@@||imp.example/widget.js$script,important", "@@||doc-only.example/widget.js$document", "@@||excl.example/widget.js$script,domain=~other.example"]
+            + (0..<2_000).flatMap { ["@@||noise-\($0).example/a.js$script,domain=other-\($0).example", "@@||noise-\($0).example/b.css$stylesheet"] }
+        let hlStart = Date()
+        let hlGen = G.generateRules(from: "", redirectSources: [G.extractRedirectLines(from: hostlessLines.joined(separator: "\n"))])
+        expect(Date().timeIntervalSince(hlStart) < 1.0 && hlGen.summary.resourceRedirectRules == 2 && hlGen.summary.skippedRules == 0
+               && Set(hlGen.rules.filter { $0.action.type == "allow" }.compactMap(\.condition.urlFilter)) == ["||media.stream.example^", "||parent.example^", "||cdn.example/widget.js", "||imp.example/widget.js"], "indexed hostless redirect filtering")
     }
 
     private static func verifyWebKitCompilesRegexFilters(_ rules: [Rule]) {
