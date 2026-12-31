@@ -17,33 +17,18 @@
 		C1A41C4D2DE089C50056F63D /* wBlockCoreService.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C452DE089C50056F63D /* wBlockCoreService.framework */; };
 		C1A41C4E2DE089C50056F63D /* wBlockCoreService.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C452DE089C50056F63D /* wBlockCoreService.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		C1A41C552DE08A040056F63D /* WBEngine in Frameworks */ = {isa = PBXBuildFile; productRef = C1A41C542DE08A040056F63D /* WBEngine */; };
-		C1A41C6C2DE08AD30056F63D /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C6B2DE08AD30056F63D /* Cocoa.framework */; };
 		C1A41C762DE08AD30056F63D /* wBlock Ads.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C1A41C692DE08AD30056F63D /* wBlock Ads.appex */; platformFilters = (macos, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		C1A41C892DE08BDA0056F63D /* wBlock Ads iOS.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C1A41C802DE08BDA0056F63D /* wBlock Ads iOS.appex */; platformFilters = (ios, xros, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		C1A41CCE2DE08CAB0056F63D /* wBlock Scripts iOS.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C1A41CB62DE08CAB0056F63D /* wBlock Scripts iOS.appex */; platformFilters = (ios, xros, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		C1E44F382E4CBA9300F58897 /* SwiftProtobuf in Frameworks */ = {isa = PBXBuildFile; productRef = C1E44F372E4CBA9300F58897 /* SwiftProtobuf */; };
-		C1F16BF02DE354C30031E7EF /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C6B2DE08AD30056F63D /* Cocoa.framework */; };
 		C1F16BFA2DE354C30031E7EF /* wBlock Security.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C1F16BEF2DE354C30031E7EF /* wBlock Security.appex */; platformFilters = (macos, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
-		C1F16C042DE354E40031E7EF /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C6B2DE08AD30056F63D /* Cocoa.framework */; };
 		C1F16C0E2DE354E40031E7EF /* wBlock Privacy.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C1F16C032DE354E40031E7EF /* wBlock Privacy.appex */; platformFilters = (macos, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
-		C1F16C182DE354FB0031E7EF /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C6B2DE08AD30056F63D /* Cocoa.framework */; };
 		C1F16C222DE354FB0031E7EF /* wBlock Foreign.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C1F16C172DE354FB0031E7EF /* wBlock Foreign.appex */; platformFilters = (macos, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
-		C1F16C2C2DE355150031E7EF /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C6B2DE08AD30056F63D /* Cocoa.framework */; };
 		C1F16C362DE355150031E7EF /* wBlock Custom.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C1F16C2B2DE355150031E7EF /* wBlock Custom.appex */; platformFilters = (macos, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		C1F16C5A2DE3557D0031E7EF /* wBlock Security iOS.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C1F16C512DE3557D0031E7EF /* wBlock Security iOS.appex */; platformFilters = (ios, xros, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		C1F16C6C2DE3558A0031E7EF /* wBlock Annoyances iOS.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C1F16C632DE3558A0031E7EF /* wBlock Annoyances iOS.appex */; platformFilters = (ios, xros, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		C1F16C902DE355BC0031E7EF /* wBlock Foreign & Experimental iOS.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C1F16C872DE355BC0031E7EF /* wBlock Foreign & Experimental iOS.appex */; platformFilters = (ios, xros, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		C1F16CB42DE355DE0031E7EF /* wBlock Custom iOS.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C1F16CAB2DE355DE0031E7EF /* wBlock Custom iOS.appex */; platformFilters = (ios, xros, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
-		C1F16D372DE36ADE0031E7EF /* wBlockCoreService.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C452DE089C50056F63D /* wBlockCoreService.framework */; };
-		C1F16D3A2DE36AE10031E7EF /* wBlockCoreService.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C452DE089C50056F63D /* wBlockCoreService.framework */; };
-		C1F16D3D2DE36AE30031E7EF /* wBlockCoreService.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C452DE089C50056F63D /* wBlockCoreService.framework */; };
-		C1F16D402DE36AE50031E7EF /* wBlockCoreService.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C452DE089C50056F63D /* wBlockCoreService.framework */; };
-		C1F16D432DE36AE70031E7EF /* wBlockCoreService.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C452DE089C50056F63D /* wBlockCoreService.framework */; };
-		C1F16D462DE36AE90031E7EF /* wBlockCoreService.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C452DE089C50056F63D /* wBlockCoreService.framework */; };
-		C1F16D4C2DE36AF20031E7EF /* wBlockCoreService.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C452DE089C50056F63D /* wBlockCoreService.framework */; };
-		C1F16D4F2DE36AF50031E7EF /* wBlockCoreService.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C452DE089C50056F63D /* wBlockCoreService.framework */; };
-		C1F16D552DE36AF90031E7EF /* wBlockCoreService.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C452DE089C50056F63D /* wBlockCoreService.framework */; };
-		C1F16D5B2DE36B060031E7EF /* wBlockCoreService.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C452DE089C50056F63D /* wBlockCoreService.framework */; };
 		C1F16D612DE36B0E0031E7EF /* wBlockCoreService.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1A41C452DE089C50056F63D /* wBlockCoreService.framework */; };
 		CB8C251C16284955BB17F3A1 /* skula.wBlock.FilterUpdateAgent.plist in Embed Launch Agents */ = {isa = PBXBuildFile; fileRef = ABB624B3E5C14E8CBFCA4484 /* skula.wBlock.FilterUpdateAgent.plist */; platformFilters = (macos, ); };
 		DD54A946D036A7EE47BAD897 /* wBlock Zapper iOS.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 8F9D80F7FB390D2D0B31D687 /* wBlock Zapper iOS.appex */; platformFilters = (ios, xros, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -172,13 +157,6 @@
 			remoteGlobalIDString = C1F16CAA2DE355DE0031E7EF;
 			remoteInfo = "wBlock Custom (iOS)";
 		};
-		C1F16D672DE36D980031E7EF /* PBXContainerItemProxy */ = {
-			isa = PBXContainerItemProxy;
-			containerPortal = C1A41C252DE0897C0056F63D /* Project object */;
-			proxyType = 1;
-			remoteGlobalIDString = C1A41C442DE089C50056F63D;
-			remoteInfo = wBlockCoreService;
-		};
 		F0010000000000000000000B /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = C1A41C252DE0897C0056F63D /* Project object */;
@@ -288,7 +266,6 @@
 		C1A41C2D2DE0897C0056F63D /* wBlock.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = wBlock.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C1A41C452DE089C50056F63D /* wBlockCoreService.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = wBlockCoreService.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		C1A41C692DE08AD30056F63D /* wBlock Ads.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "wBlock Ads.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
-		C1A41C6B2DE08AD30056F63D /* Cocoa.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Cocoa.framework; path = System/Library/Frameworks/Cocoa.framework; sourceTree = SDKROOT; };
 		C1A41C802DE08BDA0056F63D /* wBlock Ads iOS.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "wBlock Ads iOS.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
 		C1A41CB62DE08CAB0056F63D /* wBlock Scripts iOS.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "wBlock Scripts iOS.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
 		C1F16BEF2DE354C30031E7EF /* wBlock Security.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "wBlock Security.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -515,6 +492,11 @@
 			path = "wBlock Scripts (iOS)";
 			sourceTree = "<group>";
 		};
+		C1D5F0102F7B000000000001 /* ContentBlocker */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = ContentBlocker;
+			sourceTree = "<group>";
+		};
 		C1F16BF12DE354C30031E7EF /* wBlock Security */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			exceptions = (
@@ -643,8 +625,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				C1A41C6C2DE08AD30056F63D /* Cocoa.framework in Frameworks */,
-				C1F16D372DE36ADE0031E7EF /* wBlockCoreService.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -652,7 +632,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				C1F16D462DE36AE90031E7EF /* wBlockCoreService.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -668,8 +647,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				C1F16BF02DE354C30031E7EF /* Cocoa.framework in Frameworks */,
-				C1F16D3A2DE36AE10031E7EF /* wBlockCoreService.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -677,8 +654,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				C1F16C042DE354E40031E7EF /* Cocoa.framework in Frameworks */,
-				C1F16D3D2DE36AE30031E7EF /* wBlockCoreService.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -686,8 +661,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				C1F16C182DE354FB0031E7EF /* Cocoa.framework in Frameworks */,
-				C1F16D402DE36AE50031E7EF /* wBlockCoreService.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -695,8 +668,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				C1F16C2C2DE355150031E7EF /* Cocoa.framework in Frameworks */,
-				C1F16D432DE36AE70031E7EF /* wBlockCoreService.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -704,7 +675,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				C1F16D4C2DE36AF20031E7EF /* wBlockCoreService.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -712,7 +682,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				C1F16D4F2DE36AF50031E7EF /* wBlockCoreService.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -720,7 +689,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				C1F16D552DE36AF90031E7EF /* wBlockCoreService.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -728,7 +696,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				C1F16D5B2DE36B060031E7EF /* wBlockCoreService.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -776,6 +743,7 @@
 			children = (
 				C1A41C2F2DE0897C0056F63D /* wBlock */,
 				C1A41C462DE089C50056F63D /* wBlockCoreService */,
+				C1D5F0102F7B000000000001 /* ContentBlocker */,
 				C1A41C6D2DE08AD30056F63D /* wBlock Ads */,
 				C1A41C812DE08BDA0056F63D /* wBlock Ads (iOS) */,
 				C1A41CB72DE08CAB0056F63D /* wBlock Scripts (iOS) */,
@@ -790,7 +758,6 @@
 				19A5776A6FD74CF39C610F99 /* FilterUpdateAgent */,
 				F00100000000000000000004 /* FilterUpdateLoginItem */,
 				867CCA192F696EA200719EFE /* wBlock Scripts */,
-				C1A41C6A2DE08AD30056F63D /* Frameworks */,
 				C1A41C2E2DE0897C0056F63D /* Products */,
 				C10F7D172EF5DD3100D9801F /* Recovered References */,
 			);
@@ -819,14 +786,6 @@
 				8F9D80F7FB390D2D0B31D687 /* wBlock Zapper iOS.appex */,
 			);
 			name = Products;
-			sourceTree = "<group>";
-		};
-		C1A41C6A2DE08AD30056F63D /* Frameworks */ = {
-			isa = PBXGroup;
-			children = (
-				C1A41C6B2DE08AD30056F63D /* Cocoa.framework */,
-			);
-			name = Frameworks;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -1002,10 +961,10 @@
 			buildRules = (
 			);
 			dependencies = (
-				C1F16D682DE36D980031E7EF /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				C1A41C6D2DE08AD30056F63D /* wBlock Ads */,
+				C1D5F0102F7B000000000001 /* ContentBlocker */,
 			);
 			name = "wBlock Ads";
 			productName = "wBlock Ads";
@@ -1026,6 +985,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				C1A41C812DE08BDA0056F63D /* wBlock Ads (iOS) */,
+				C1D5F0102F7B000000000001 /* ContentBlocker */,
 			);
 			name = "wBlock Ads iOS";
 			productName = "wBlock Ads (iOS)";
@@ -1067,6 +1027,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				C1F16BF12DE354C30031E7EF /* wBlock Security */,
+				C1D5F0102F7B000000000001 /* ContentBlocker */,
 			);
 			name = "wBlock Security";
 			productName = "wBlock Security";
@@ -1087,6 +1048,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				C1F16C052DE354E40031E7EF /* wBlock Privacy */,
+				C1D5F0102F7B000000000001 /* ContentBlocker */,
 			);
 			name = "wBlock Privacy";
 			productName = "wBlock Privacy";
@@ -1107,6 +1069,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				C1F16C192DE354FB0031E7EF /* wBlock Foreign */,
+				C1D5F0102F7B000000000001 /* ContentBlocker */,
 			);
 			name = "wBlock Foreign";
 			productName = "wBlock Foreign & Experimental";
@@ -1127,6 +1090,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				C1F16C2D2DE355150031E7EF /* wBlock Custom */,
+				C1D5F0102F7B000000000001 /* ContentBlocker */,
 			);
 			name = "wBlock Custom";
 			productName = "wBlock Custom";
@@ -1147,6 +1111,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				C1F16C522DE3557D0031E7EF /* wBlock Security (iOS) */,
+				C1D5F0102F7B000000000001 /* ContentBlocker */,
 			);
 			name = "wBlock Security iOS";
 			productName = "wBlock Security (iOS)";
@@ -1167,6 +1132,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				C1F16C402DE355670031E7EF /* wBlock Privacy (iOS) */,
+				C1D5F0102F7B000000000001 /* ContentBlocker */,
 			);
 			name = "wBlock Annoyances iOS";
 			productName = "wBlock Annoyances (iOS)";
@@ -1187,6 +1153,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				C1F16C882DE355BC0031E7EF /* wBlock Foreign (iOS) */,
+				C1D5F0102F7B000000000001 /* ContentBlocker */,
 			);
 			name = "wBlock Foreign & Experimental iOS";
 			productName = "wBlock Foreign (iOS)";
@@ -1207,6 +1174,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				C1F16CAC2DE355DE0031E7EF /* wBlock Custom (iOS) */,
+				C1D5F0102F7B000000000001 /* ContentBlocker */,
 			);
 			name = "wBlock Custom iOS";
 			productName = "wBlock Custom (iOS)";
@@ -1820,11 +1788,6 @@
 			);
 			target = C1F16CAA2DE355DE0031E7EF /* wBlock Custom iOS */;
 			targetProxy = C1F16CB22DE355DE0031E7EF /* PBXContainerItemProxy */;
-		};
-		C1F16D682DE36D980031E7EF /* PBXTargetDependency */ = {
-			isa = PBXTargetDependency;
-			target = C1A41C442DE089C50056F63D /* wBlockCoreService */;
-			targetProxy = C1F16D672DE36D980031E7EF /* PBXContainerItemProxy */;
 		};
 		D5FCECBF423348439B5AED9F /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
